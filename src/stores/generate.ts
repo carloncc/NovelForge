@@ -63,6 +63,7 @@ import {
 } from "../core/visualBibleWorkflow";
 import {
   computeProjectVisualBibleFingerprint,
+  loadVisualBible,
   refreshVisualBibleFingerprint,
   syncBibleCharactersWithCards,
 } from "../core/visualBible";
@@ -4617,11 +4618,13 @@ function onCardsSaved(cards: unknown): void {
 /** #1406：卡片保存后把视觉守门指纹对齐到当前输入（无守门/无小说时跳过；失败不阻断保存）。 */
 async function syncFingerprintAfterCardsSaved(): Promise<void> {
   const out = projectState.outputDir;
-  const bible = projectState.visualBible;
+  let bible = projectState.visualBible;
   const novel = projectState.novel;
   const cards = projectState.lastResult?.cards;
   if (!out || !bible || !novel || !cards) return;
   try {
+    const loaded = await loadVisualBible(out);
+    if (loaded.visualBible) projectState.visualBible = bible = loaded.visualBible;
     const fp = await computeProjectVisualBibleFingerprint(out, bible, novel, cards.characters);
     await refreshVisualBibleFingerprint(out, bible, fp, cards.characters);
   } catch {

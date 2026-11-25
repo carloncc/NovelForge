@@ -3,7 +3,7 @@ import { rawReferenceBase64, ReferenceImageError, referenceDataUrl, referenceRou
 import { tauri } from "../utils/tauri";
 import { activeAbortSignal } from "./abort";
 import { log } from "../utils/logger";
-import { classifyError } from "../utils/errorClassifier";
+import { classifyError, isPermanentAccountFailure } from "../utils/errorClassifier";
 import { normalizeProviderBaseUrl, customHeadersFor, joinApiPath } from "./baseUrl";
 
 /**
@@ -141,6 +141,16 @@ export interface AdapterTemplate {
   voices?: string[];
   /** 响应直接是二进制内容（如 OpenAI TTS 的原始音频），不解析 JSON */
   rawResponse?: boolean;
+  /**
+   * 线路是否支持**真正的透明背景**（模型侧直接产出带 alpha 的 PNG，无需绿幕 + 本地抠图）。
+   *
+   * 默认 undefined = 不支持：只有确实支持该参数的模板才显式声明 true
+   * （OpenAI 官方 gpt-image 走 /v1/images/generations 支持 `background: "transparent"`，
+   *  并要求 `output_format: "png"` —— 见 templates.ts 的 openai-image）。
+   * **中转线路是否真的转发该参数只能实测**：模板声明了、但回执图没有 alpha 时，
+   * core/images.ts 会 warn 一次并自动回退绿幕 + 色度键（并把该线路记入否决集合，本次运行不再尝试）。
+   */
+  supportsTransparentBackground?: boolean;
   description?: string;
 }
 
@@ -156,6 +166,11 @@ interface UnifiedImageInput {
   count?: number;
   seed?: number;
   format?: string;
+  /**
+   * 请求模型直接产出透明底（仅模板声明 supportsTransparentBackground 时才会真的带上参数）。
+   * 调用方（core/images.ts）负责「用户开关 + 线路能力 + 该线路未被实测否决」三重判定。
+   */
+  transparentBackground?: boolean;
 }
 
 /**
@@ -558,9 +573,10 @@ async function decodeResult(
 
 /** 结果数据合法性校验：模型拒答/说明文字（Gemini 的 content.parts[0].text 等）常被 smartPick 当数据返回，
  * 直接在写盘后表现为损坏 .png。这里至少拦掉「非 base64 文本」与「图片缺少已知文件头」。 */
-function assertEncodedPayload(value: string, mime: string | undefined): void {
+export function assertEncodedPayload(value: unknown, mime: string | undefined): asserts value is string {
+  if (typeof value !== "string") throw new Error("结果数据不是合法 base64（预期图片/音频字符串）");
   const compact = value.replace(/\s+/g, "");
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact) || compact.length % 4 === 1) {
     throw new Error(`结果数据不是合法 base64（疑似模型返回了文本而非图片/音频）：${value.slice(0, 80)}`);
   }
   const m = (mime ?? "").toLowerCase();
@@ -626,12 +642,10 @@ async function retrySleep(ms: number, isAborted?: () => boolean): Promise<void> 
 
 /** 请求体里是否真的带了图片（data-url 或 png/jpeg/gif/webp 的 base64 magic）——只有带了图才把 413 归到「线路拒图」 */
 const IMAGE_PAYLOAD_MAGIC = /data:image\/[a-z0-9.+-]+;base64,|iVBORw0KGgo|\/9j\/|R0lGOD|UklGR/;
-function bodyCarriesImagePayload(body: Record<string, unknown>): boolean {
-  for (const value of Object.values(body)) {
-    if (typeof value !== "string" || value.length <= 1024) continue;
-    if (IMAGE_PAYLOAD_MAGIC.test(value.slice(0, 64))) return true;
-  }
-  return false;
+function bodyCarriesImagePayload(body: unknown): boolean {
+  if (typeof body === "string") return body.length > 1024 && IMAGE_PAYLOAD_MAGIC.test(body.slice(0, 64));
+  if (!body || typeof body !== "object") return false;
+  return Object.values(body).some(bodyCarriesImagePayload);
 }
 
 /** 构造 multipart/form-data 字符串（跨 Tauri/浏览器统一，无需真实 FormData） */
@@ -726,6 +740,10 @@ async function requestWithRetry(
         const routeHint = bodyCarriesImagePayload(body) ? referenceRouteRejection(raw) : undefined;
         if (routeHint) throw new ReferenceImageError(routeHint, "REFERENCE_UNSUPPORTED");
       }
+      // 保留账号错误正文并立即交给配音调度停用对应通道，不能把 429 的额度耗尽丢成普通限流。
+      if (template.capability === "tts" && res.status >= 400 && isPermanentAccountFailure(raw)) {
+        throw httpStatusError(res.status, `API 错误 ${res.status}: ${raw.slice(0, 300)}`);
+      }
       if (res.status >= 500 || res.status === 429) {
         throw httpStatusError(res.status, `HTTP ${res.status}`);
       }
@@ -755,6 +773,7 @@ async function requestWithRetry(
     } catch (e) {
       lastErr = e;
       const err = e as { status?: number; message?: string };
+      if (template.capability === "tts" && isPermanentAccountFailure(err.message ?? "")) throw e;
       const cls = classifyError(e, err.status);
       if (cls === "auth" || cls === "invalid_param" || cls === "aborted" || cls === "content_moderation") {
         throw e;
@@ -881,9 +900,9 @@ export function joinUrl(base: string, endpoint: string): string {
 }
 
 /**
- * B102：是否为官方 OpenAI 图像通道：base_url 命中 api.openai.com，或模型名为 GPT-image/DALL·E 系列。
+ * B102：只按 api.openai.com 域名识别官方图像通道，保留中转站的独立协议行为。
  * 官方 /v1/images/generations 不接受 response_format（会 400 unknown_parameter），
- * 也不支持在 generations 里携带参考图（参考图必须走 /v1/images/edits，本版本未实现）。
+ * 参考图由 generateImage 分派到 /v1/images/edits，不进入此处的 generations 传输。
  */
 export function isOfficialOpenAIImage(cfg: ApiConfig): boolean {
   const base = (cfg.baseUrl || "").trim().toLowerCase().replace(/^https?:\/\//, "");
@@ -1026,13 +1045,19 @@ export async function unifiedImage(
   // 提前抛类型化错误给出可行动提示，避免用户只看到官方 400 unknown_parameter/请求体超限后不知所措。
   if (references.length > 0 && isOfficialOpenAIImage(cfg)) {
     throw new ReferenceImageError(
-      "官方 GPT-image/DALL·E 的参考图需走 /v1/images/edits（本版本暂不支持），请改用支持 reference 的中转线路，或换用支持图生图的图像模型",
+      "当前模型的参考图不能通过官方 /v1/images/generations 发送；请选择支持 /v1/images/edits 的 GPT Image 模型，或支持参考图的图像线路",
       "REFERENCE_UNSUPPORTED",
     );
   }
   const rawReferences = references.map(rawReferenceBase64);
   const dataUrlReferences = references.map(referenceDataUrl);
   const encodedReferences = input.referenceEncoding === "data-url" ? dataUrlReferences : rawReferences;
+  const subjectReferences = references
+    .filter((reference) => reference.role === "identity")
+    .map((reference) => ({ type: "character", image_file: referenceDataUrl(reference) }));
+  if (template.id === "minimax-image" && references.some((reference) => reference.role !== "identity" && reference.required !== false)) {
+    throw new ReferenceImageError("MiniMax subject references support character identity images, not required style or structure references", "REFERENCE_UNSUPPORTED");
+  }
   return callUnified({
     cfg,
     template,
@@ -1051,6 +1076,7 @@ export async function unifiedImage(
       refImageDataUrl: dataUrlReferences[0],
       refImage2DataUrl: dataUrlReferences[1],
       refImage3DataUrl: dataUrlReferences[2],
+      subjectReferences: subjectReferences.length ? subjectReferences : undefined,
       count: input.count ?? 1,
       seed: input.seed,
       width: input.width,
@@ -1059,6 +1085,10 @@ export async function unifiedImage(
       sizeRatio: sizeRatio(input.width, input.height),
       sizeString: sizeString(input.width, input.height),
       sizeOpenAI: sizeOpenAI(input.width, input.height),
+      // 透明底：只有模板 requestMap 引用了 $background / $outputFormat 才进请求体（buildRequestBody 只按 requestMap 构造）。
+      // 未请求透明底时给 undefined —— JSON.stringify 会整键丢弃，不会给不支持该参数的线路塞未知字段（那会 400）。
+      background: input.transparentBackground ? "transparent" : undefined,
+      outputFormat: input.transparentBackground ? "png" : undefined,
     },
   });
 }

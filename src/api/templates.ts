@@ -1,4 +1,6 @@
 import type { AdapterTemplate } from "./universal";
+import type { ApiConfig } from "../core/types";
+import { protocolForConfig } from "./providers";
 
 /**
  * 预置服务商适配模板（图像 / TTS）。
@@ -17,13 +19,20 @@ const PRESET_TEMPLATES: AdapterTemplate[] = [
       n: "$count",
       size: "$sizeOpenAI",
       response_format: { value: "b64_json" },
+      // 透明底（gpt-image 系）：background/output_format 只在请求透明底时才有值
+      // （$background / $outputFormat 未请求时是 undefined，JSON.stringify 整键丢弃，
+      //  不会给智谱 CogView 这类不支持该参数的兼容线路塞未知字段）。
+      // 官方要求 background:"transparent" 时 output_format 必须是 png/webp。
+      background: "$background",
+      output_format: "$outputFormat",
       image: "$refImage",
       image2: "$refImage2",
       image3: "$refImage3",
       seed: "$seed",
     },
     response: { path: "data", encoding: "base64", mime: "image/png" },
-    description: "标准 OpenAI 兼容：POST /v1/images/generations，响应 data[0].b64_json 或 url",
+    supportsTransparentBackground: true,
+    description: "标准 OpenAI 兼容：POST /v1/images/generations，响应 data[0].b64_json 或 url；支持透明底（gpt-image 系：background=transparent + output_format=png）",
   },
   {
     id: "siliconflow-image",
@@ -81,9 +90,7 @@ const PRESET_TEMPLATES: AdapterTemplate[] = [
       aspect_ratio: "$sizeRatio",
       n: "$count",
       response_format: { value: "base64" },
-      image: "$refImage",
-      image2: "$refImage2",
-      image3: "$refImage3",
+      subject_reference: "$subjectReferences",
     },
     response: { path: "data.image_base64", encoding: "none", mime: "image/png" },
     description: "MiniMax 专有：POST /v1/image_generation，响应 data.image_base64（请求已强制 response_format=base64）",
@@ -264,7 +271,7 @@ type CustomTemplateCheck =
 const TEMPLATE_TOP_KEYS = new Set([
   "id", "name", "capability", "mode", "endpoint", "method", "headers",
   "contentType", "auth", "requestMap", "response", "poll", "voices",
-  "rawResponse", "description",
+  "rawResponse", "supportsTransparentBackground", "description",
 ]);
 export function checkCustomTemplate(raw: string | undefined): CustomTemplateCheck {
   const text = (raw ?? "").trim();
@@ -308,4 +315,18 @@ export function resolveTemplate(cfg: { adapter?: string; extra?: Record<string, 
 
 export function templatesForCapability(capability: "image" | "tts"): AdapterTemplate[] {
   return PRESET_TEMPLATES.filter((t) => t.capability === capability);
+}
+
+/**
+ * 图像线路**真正生效**的模板（唯一真源）：优先自定义/预置模板，其次按协议兜底。
+ *
+ * 为什么必须收口成一个函数：旧配置的通道 `adapter` 是空串（存量用户大量如此），
+ * 此时 resolveTemplate 返回 undefined，而 generateImage 会按协议兜底到 openai-image。
+ * 若「透明底能力判定」自己另写一份口径（只看 resolveTemplate），就会出现
+ * 「判定说不支持 → 不请求透明底」而实际请求本来会走支持透明底的模板——
+ * 用户打开开关却毫无效果，且没有任何日志线索。generateImage 与能力判定必须调同一个函数。
+ */
+export function resolveImageTemplate(cfg: ApiConfig): AdapterTemplate {
+  return resolveTemplate(cfg)
+    ?? getTemplate(protocolForConfig(cfg, "image") === "siliconflow-image" ? "siliconflow-image" : "openai-image")!;
 }

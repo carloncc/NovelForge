@@ -167,6 +167,8 @@ export async function saveEditedCards(
   }
   // demo/正式隔离：只写当前模式的文件。旧实现同时写两份同一 payload，
   // demo 改卡污染正式、正式改卡污染 demo，且 _novelFp 被单值覆盖导致误作废。
+  const { syncEditedCharacterReferences } = await import("./visualBible");
+  await syncEditedCharacterReferences(outputDir, oldCards?.characters ?? [], cards.characters);
   const payload = novelFp ? { ...cards, _novelFp: novelFp } : cards;
 
   await tauri.writeTextFile(`${metaDir}/${cachePrefix}.json`, JSON.stringify(payload, null, 2));
@@ -192,7 +194,7 @@ export async function saveEditedCards(
   // 立绘/物品图缓存失效：只清「被删除/绘画相关字段变化」的角色与物品。
   // 旧实现每次保存全删 figure_/item_：只改个音色也要重画全书立绘。绘画相关字段以外
   // （音色/性别/性格/主题色等）的改动不碰图片缓存。
-  const IMAGE_FIELDS: (keyof CharacterCard)[] = ["imagePrompt", "threeViewPrompt", "actions", "costumes", "emotions"];
+  const IMAGE_FIELDS: (keyof CharacterCard)[] = ["imagePrompt", "threeViewPrompt", "actions", "costumes", "emotions", "referenceImage", "referenceImagePath"];
   const deadCharIds = new Set<string>();
   const deadItemIds = new Set<string>();
   if (oldCards) {

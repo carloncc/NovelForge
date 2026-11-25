@@ -19,7 +19,8 @@ import type {
 import type { ApiConfig } from "./types";
 import { DEFAULT_BACKGROUND_REUSE } from "./types";
 import { generateImage, ReferenceImageError, VisionApiError, setImageConcurrency, chatCompletion } from "../api/openaiCompatible";
-import { referenceRouteRejection, resolveImageModelCapabilities } from "../api/providers";
+import { rawReferenceBase64, referenceRouteRejection, resolveImageModelCapabilities } from "../api/providers";
+import { resolveImageTemplate } from "../api/templates";
 import { editImageVariant, editImageWithReferences, supportsImageEdits } from "../api/imageEdits";
 import { verifyImage } from "./selfcheck";
 import { runFaceCompositeTask } from "./faceComposite";
@@ -27,19 +28,23 @@ import { isExpressionDiffTask, verifyExpressionFiles } from "./spriteVerify";
 import { describeReferenceImageCached } from "./recognize";
 import { tauri } from "../utils/tauri";
 import { errMsg } from "../utils/errors";
+import { pngAlphaStats, transparentBackgroundIgnored } from "../utils/pngAlpha";
+import { compositeSolidColor } from "../utils/nodeCutout";
 import { classifyError } from "../utils/errorClassifier";
 import { sanitizePrompt, appendSafeStyleSuffix } from "../utils/promptRewriter";
 import { cutoutErrorHint } from "../utils/cutoutErrorHint";
-import { imageMimeForPath } from "../utils/mime";
+import { detectedImageExtension, imageMimeForBase64, imageMimeForPath } from "../utils/mime";
+export { detectedImageExtension } from "../utils/mime";
 import { configState } from "../stores/config";
-import { cacheDirFor, cacheHit, IMAGE_EXTS } from "./cache";
+import { cacheDirFor, cacheHit, IMAGE_EXTS, stripImageExt } from "./cache";
+import { moveToRecovery } from "../utils/fileRecovery";
 import { sanitizeId } from "./render";
 import { log as logger } from "../utils/logger";
 import { readAssetMap, updateAssetMap } from "./assetMap";
 import { safeSlice } from "../utils/text";
 import { capByBudget, figureBudgetFor, resolveFigureTier } from "./figureBudget";
 import { imageUsageReport, usageIsKnown } from "./imageUsage";
-import { stableHash } from "./ids";
+import { contentHash64, stableHash } from "./ids";
 
 interface ImageResultMap {
   bg: Record<string, string>;
@@ -258,10 +263,13 @@ const EMOTION_EDIT_HINT: Record<string, string> = {
 export function expressionEditPrompt(task: ImageTask): string {
   const key = (task.emotion ?? "").toLowerCase();
   const hint = EMOTION_EDIT_HINT[key] ?? (key || "the requested emotion");
+  const selfCheckFix = /IMPORTANT FIX:\s*([\s\S]*)/.exec(task.prompt)?.[1]?.trim();
+  const corrections = [task.editInstructions?.trim(), selfCheckFix].filter(Boolean);
   return [
     `Edit this character sprite: change ONLY the facial expression to "${hint}".`,
-    "Keep everything else exactly the same: identical character and face, same hairstyle and hair color, same outfit and accessories, same body pose and arm position, same framing and crop, same lighting and shadows, same plain green screen background, same anime art style.",
+    "Keep everything else exactly the same: identical character and face, same hairstyle and hair color, same outfit and accessories, same body pose and arm position, same framing and crop, same lighting and shadows, same plain green screen background if present, preserve any existing background transparency, same anime art style.",
     "Do not redesign or restyle the character. Do not change the pose. Do not add text, watermark, logos, extra hands or extra limbs.",
+    ...(corrections.length ? [`Apply these requested corrections while preserving the character identity: ${corrections.join("; ")}`] : []),
   ].join(" ");
 }
 
@@ -287,14 +295,50 @@ const FIGURE_BG_SUFFIX =
 const ITEM_BG_SUFFIX =
   ", object isolated for transparent cutout, on a solid chroma key green background #00FF00 filling 100% of every exposed area including gaps and around the complete object silhouette, the background is exactly uniform pure green with no gradient, pattern, texture, reflection, floor, shadow or text, dark and black parts of the object remain fully opaque with their original colors, no gray transparency on the object, no people, no characters";
 
+/* ---------- 透明底专用后缀（gpt-image 系模型侧透明背景）----------
+ * 与上面的绿幕后缀**互斥**：绿幕后缀里的 "solid chroma key green background" 会把透明底重新画成绿底，
+ * 所以两条路各自有一份后缀，任务同时带两份提示词（见 backgroundVariants），
+ * 执行期按「用户开关 + 线路模板能力 + 该线路未被实测否决」挑一份（见 runImageTask）。
+ * 措辞只做**正面要求**（isolated subject / fully transparent background / no background elements），
+ * 不再拼绿幕那套「排除纯色背景」的词——那类词本意是逼模型画绿幕，与"要透明底"直接冲突。 */
+const FIGURE_TRANSPARENT_SUFFIX =
+  ", isolated subject, fully transparent background, no background elements, the area behind the character is fully transparent (real alpha channel) with nothing drawn in it, no scenery, no floor, no backdrop, no shadow under the character, keep the silhouette clean and complete against the transparent background, transparent background preserved in the output PNG, character stands centered with the whole figure inside the frame, full body visible from head to feet including shoes, nothing cropped, no half-body framing, no close-up, no waist-up composition";
+const ITEM_TRANSPARENT_SUFFIX =
+  ", isolated subject, fully transparent background, no background elements, the area around the object is fully transparent (real alpha channel) with nothing drawn in it, no scenery, no floor, no shadow, no reflection, no text, dark and black parts of the object remain fully opaque with their original colors, transparent background preserved in the output PNG";
+
 /** 人物类任务的构图负面词：明确排除半身/裁切/特写，保证立绘全身（三视图同） */
 const FIGURE_NEGATIVE =
   "half body, half-body, portrait crop, bust shot, waist-up composition, close-up, cropped head, cropped legs, cropped feet, out of frame, zoomed-in framing";
 const FIGURE_KINDS = new Set<ImageTask["kind"]>(["figure", "action", "threeview"]);
 
-/** 本次任务的有效负面词 = 全局负面词 +（人物类任务）构图负面词 */
-function effectiveNegative(task: ImageTask, negativePrompt: string | undefined): string | undefined {
-  const parts = [negativePrompt?.trim(), FIGURE_KINDS.has(task.kind) ? FIGURE_NEGATIVE : ""].filter(Boolean);
+/**
+ * 透明底模式下必须从负面词里剔除的「排除纯色背景」词。
+ *
+ * 这些词（DEFAULT_NEGATIVE 里的 black/dark/white/gray/plain/solid color/gradient/empty background）
+ * 本意是逼模型画**纯色绿幕**好让色度键抠图，但与"要模型直接产出透明底"直接冲突：
+ * 负面词把"纯色背景"整类排除掉，模型就只剩"画点别的东西"这一条路，透明底反而更不稳定。
+ */
+const TRANSPARENT_CONFLICTING_NEGATIVE =
+  /\b(?:black|dark|white|gray|grey|plain|solid\s+color|gradient|empty)\s+background\b/gi;
+
+/** 剔掉与透明底冲突的负面词（纯函数，供单测）：只删上述短语，其余负面词原样保留 */
+export function stripTransparentConflictingNegative(negative: string | undefined): string | undefined {
+  const raw = (negative ?? "").trim();
+  if (!raw) return undefined;
+  const cleaned = raw
+    .replace(TRANSPARENT_CONFLICTING_NEGATIVE, "")
+    .replace(/\s*,\s*(?=,)/g, ", ")
+    .replace(/^[\s,]+|[\s,]+$/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return cleaned || undefined;
+}
+
+/** 本次任务的有效负面词 = 全局负面词 +（人物类任务）构图负面词；
+ *  透明底模式（transparent=true）下先剔掉与透明底冲突的「排除纯色背景」词。 */
+function effectiveNegative(task: ImageTask, negativePrompt: string | undefined, transparent = false): string | undefined {
+  const base = transparent ? stripTransparentConflictingNegative(negativePrompt) : negativePrompt?.trim();
+  const parts = [base, FIGURE_KINDS.has(task.kind) ? FIGURE_NEGATIVE : ""].filter(Boolean);
   return parts.length ? parts.join(", ") : undefined;
 }
 
@@ -335,6 +379,10 @@ export function assertImageSizeWithinLimit(
 const THREEVIEW_GREEN_SUFFIX =
   ", three-view character reference sheet, front view / side view / back view, neutral standing pose, calm expression, full body visible, solid chroma key green #00FF00 background filling 100% of every exposed area including all gaps between hair strands, between fingers, between clothing folds, and around every body contour edge, the background in these gaps is the exact same pure #00FF00 green, absolutely no volumetric shadow, no self-shadow, no depth darkening, no ambient occlusion, no contact shadow on the background, on a solid chroma key green background, the background is pure #00FF00 green, completely uniform flat color filling 100% of the background area, every pixel of the background area is exactly the same green, no gradient, no pattern, no texture, no other colors, no white, no black, no gray, no shadow";
 
+/** 三视图/角色基准图的透明底版后缀（与 THREEVIEW_GREEN_SUFFIX 互斥，见 FIGURE_TRANSPARENT_SUFFIX 的说明） */
+const THREEVIEW_TRANSPARENT_SUFFIX =
+  ", three-view character reference sheet, front view / side view / back view, neutral standing pose, calm expression, full body visible, isolated subject, fully transparent background, no background elements, the area behind the character is fully transparent (real alpha channel) with nothing drawn in it, no scenery, no floor, no backdrop, no shadow, transparent background preserved in the output PNG";
+
 // 风格锚点：一张纯场景/无人物的画风基准图，后续所有背景/CG 以它做参考图，强制全项目同一画风
 const ANCHOR_PROMPT =
   "anime background scenery, a serene countryside valley at golden hour with distant mountains and a small village, soft lighting, cinematic wide shot, no people, no text";
@@ -368,6 +416,31 @@ const CHARACTER_BASELINE_SUFFIX =
 const CHARACTER_BASELINE_REF_HINT =
   ", based on the reference image: keep the exact same character (hair, eyes, clothing, colors, proportions, art style), single front-facing full-body character reference portrait";
 
+/** 角色基准图的透明底版后缀（图片小说基准图同样带绿幕，见 CHARACTER_BASELINE_SUFFIX） */
+const CHARACTER_BASELINE_TRANSPARENT_SUFFIX =
+  ", single character reference portrait, one character only, front view facing the viewer, neutral standing pose, calm neutral expression, "
+  + "full body visible from head to feet, centered with the whole figure inside the frame, plain uncluttered composition, "
+  + "no other characters, no panels, no multiple views, no inset close-ups, no text, no labels, no watermark, "
+  + "isolated subject, fully transparent background, no background elements, "
+  + "the area behind the character is fully transparent (real alpha channel) with nothing drawn in it, "
+  + "no scenery, no floor, no backdrop, no shadow, transparent background preserved in the output PNG";
+
+/**
+ * 同一条提示词的**两份**背景变体：绿幕版（默认）与透明底版。
+ *
+ * 为什么两份都挂在任务上而不是执行期现拼：提示词在 buildImageTasks 里构建，而
+ * 「是否走透明底」要等执行期才知道（依赖当前图像线路的模板能力 + 用户开关 + 该线路是否已被实测否决），
+ * buildImageTasks 是纯函数、拿不到 cfg。两份都带上，runImageTask 挑一份即可，
+ * 既不用在执行期做字符串手术，也保证绿幕路径逐字不变（存量缓存/行为零影响）。
+ */
+function backgroundVariants(
+  base: string,
+  greenSuffix: string,
+  transparentSuffix: string,
+): Pick<ImageTask, "prompt" | "transparentPrompt"> {
+  return { prompt: base + greenSuffix, transparentPrompt: base + transparentSuffix };
+}
+
 /** 背景/CG 风格锚定提示：参考图为画风基准，内容必须全新 */
 const STYLE_ANCHOR_HINT =
   ", same exact art style, line rendering, color palette, lighting and texture quality as the reference image, but an entirely different scene with different content";
@@ -386,11 +459,10 @@ function filterStyleOnlyFromDescription(description: string): string {
 }
 
 function inlineIdentityReference(rawImage: string): ImageReference {
-  const match = /^data:(image\/[a-z0-9.+-]+);base64,(.+)$/is.exec(rawImage.trim());
   return {
     role: "identity",
     dataB64: rawImage,
-    mime: match?.[1] ?? "image/png",
+    mime: imageMimeForBase64(rawImage),
     required: true,
   };
 }
@@ -1115,11 +1187,13 @@ export function buildImageTasks(
           kind: "threeview",
           id: `${char.id}_threeview`,
           characterId: char.id,
-          prompt:
-            stripBackground(char.threeViewPrompt || threeViewFallback(char.imagePrompt)) +
-            figureStyle +
-            (char.referenceImage ? THREEVIEW_REF_HINT : "") +
+          ...backgroundVariants(
+            stripBackground(char.threeViewPrompt || threeViewFallback(char.imagePrompt))
+              + figureStyle
+              + (char.referenceImage ? THREEVIEW_REF_HINT : ""),
             THREEVIEW_GREEN_SUFFIX,
+            THREEVIEW_TRANSPARENT_SUFFIX,
+          ),
           ...(char.referenceImage ? { references: [inlineIdentityReference(char.referenceImage)] } : {}),
           fileName: `threeview_${sanitizeId(char.id)}.png`,
           width: 1024,
@@ -1137,10 +1211,13 @@ export function buildImageTasks(
             kind: "threeview",
             id: `${char.id}_threeview`,
             characterId: char.id,
-            prompt: baselineBody
-              + figureStyle
-              + (char.referenceImage ? CHARACTER_BASELINE_REF_HINT : "")
-              + CHARACTER_BASELINE_SUFFIX,
+            ...backgroundVariants(
+              baselineBody
+                + figureStyle
+                + (char.referenceImage ? CHARACTER_BASELINE_REF_HINT : ""),
+              CHARACTER_BASELINE_SUFFIX,
+              CHARACTER_BASELINE_TRANSPARENT_SUFFIX,
+            ),
             ...(char.referenceImage ? { references: [inlineIdentityReference(char.referenceImage)] } : {}),
             fileName: `threeview_${sanitizeId(char.id)}.png`,
             width: 1024,
@@ -1165,7 +1242,9 @@ export function buildImageTasks(
           emotion: emoId,
           // 表情差分：GPT-Image 线路优先走编辑端点（以普通立绘为原图，只改表情、其余保持）
           ...(isNormal ? {} : { editVariant: "expression" as const }),
+          ...(!isNormal && opts.feedback?.trim() ? { editInstructions: opts.feedback.trim() } : {}),
           prompt: emotionPrompt(char.imagePrompt, emoId, emoRaw) + REF_HINT + figureStyle + FIGURE_BG_SUFFIX,
+          transparentPrompt: emotionPrompt(char.imagePrompt, emoId, emoRaw) + REF_HINT + figureStyle + FIGURE_TRANSPARENT_SUFFIX,
           refFromTask: isNormal ? (threeView ? `${char.id}_threeview` : undefined) : char.id,
           fileName: `figure_${sanitizeId(char.id)}_${emoId}.png`,
           width: 1024,
@@ -1183,6 +1262,7 @@ export function buildImageTasks(
           emotion: "normal",
           costume: ct.id,
           prompt: stripBackground(ct.prompt) + REF_HINT + figureStyle + FIGURE_BG_SUFFIX,
+          transparentPrompt: stripBackground(ct.prompt) + REF_HINT + figureStyle + FIGURE_TRANSPARENT_SUFFIX,
           refFromTask: `${char.id}_threeview`,
           fileName: `figure_${sanitizeId(char.id)}_ct_${sanitizeId(ct.id)}_normal.png`,
           width: 1024,
@@ -1198,6 +1278,7 @@ export function buildImageTasks(
           characterId: char.id,
           actionId: a.id,
           prompt: stripBackground(a.prompt) + ACTION_CLARITY_HINT + REF_HINT + figureStyle + FIGURE_BG_SUFFIX,
+          transparentPrompt: stripBackground(a.prompt) + ACTION_CLARITY_HINT + REF_HINT + figureStyle + FIGURE_TRANSPARENT_SUFFIX,
           refFromTask: `${char.id}_threeview`,
           fileName: `figure_${sanitizeId(char.id)}_act_${sanitizeId(a.id)}.png`,
           width: 1024,
@@ -1222,6 +1303,7 @@ export function buildImageTasks(
         kind: "item",
         id: item.id,
         prompt: stripBackground(item.imagePrompt) + figureStyle + ITEM_BG_SUFFIX,
+        transparentPrompt: stripBackground(item.imagePrompt) + figureStyle + ITEM_TRANSPARENT_SUFFIX,
         fileName: `item_${sanitizeId(item.id)}.png`,
         width: 1024,
         height: 1024,
@@ -1582,6 +1664,99 @@ async function copyMaterial(mat: MaterialAsset, targetPath: string): Promise<voi
 
 /** 生成失败是否可重试（网络/5xx/429/超时/参考图类/服务端临时错误可重试；参数/鉴权/格式类不可重试） */
 
+/* ==================== 模型侧透明底（gpt-image 系）====================
+ * 官方 gpt-image 走 /v1/images/generations 时支持 `background: "transparent"`（要求 output_format: png），
+ * 模型直接产出带 alpha 的 PNG——比「绿幕 + 本地色度键」干净（无绿边、无发丝缝隙残留），
+ * 也省掉一次本地抠图。整条链路三件事：
+ *   ① 提示词换成透明底版（不再拼绿幕，见 FIGURE_TRANSPARENT_SUFFIX / backgroundVariants）；
+ *   ② 请求体带 background/output_format（经模板 requestMap 的 $background / $outputFormat，见 templates.ts）；
+ *   ③ **回执校验**：返回图没有 alpha 就说明该线路忽略了参数 → warn 一次 + 自动回退绿幕 + 色度键。
+ * 默认关闭：能力标记只有确实支持的模板才开（templates.ts 的 openai-image），
+ * 且还要用户在生成设置里打开开关（configState.cutout.transparentBackground）。
+ */
+
+/** 已被实测否决透明底的线路（baseUrl|model|adapter）：回执图没有 alpha 时记入。
+ *  同一条线路一次运行只提示一次、也只白试一次——后续任务直接走绿幕路径，不再多烧一次付费调用。 */
+const transparentUnsupportedLines = new Set<string>();
+
+/** 复位否决集合（仅测试用：否则同进程内的后续用例看不到已记录过的线路） */
+export function resetTransparentBackgroundLines(): void {
+  transparentUnsupportedLines.clear();
+}
+
+/** 线路标识：同一 baseUrl + model + 适配器才算同一条线路（换模型/换线路要重新实测） */
+export function transparentLineKey(cfg: ApiConfig | undefined): string {
+  if (!cfg) return "";
+  const base = (cfg.baseUrl ?? "").replace(/\/+$/, "").toLowerCase();
+  return `${base}|${(cfg.model ?? "").toLowerCase()}|${cfg.adapter ?? ""}`;
+}
+
+/** 该线路是否已在本次运行内被实测否决透明底 */
+export function transparentBackgroundRejected(cfg: ApiConfig | undefined): boolean {
+  const key = transparentLineKey(cfg);
+  return !!key && transparentUnsupportedLines.has(key);
+}
+
+/**
+ * 是否走模型侧透明底（纯函数，供单测）：四个条件同时成立才走 ——
+ *  ① 任务本身带透明底版提示词（只有立绘/动作/物品/三视图这类原本强制绿幕的任务有；
+ *     背景/CG/分镜不需要透明底，一律 false）；
+ *  ② 用户在生成设置里打开了开关（默认关闭）；
+ *  ③ 当前线路模板声明 supportsTransparentBackground（默认不声明=不支持）；
+ *  ④ 该线路本次运行内还没被实测否决（回执图没有 alpha 时记入）。
+ * 条件 ③ 是「不硬编码在 universal.ts 里」的关键：能力由模板声明，执行期只做与运算。
+ */
+export function shouldUseTransparentBackground(input: {
+  hasTransparentPrompt: boolean;
+  settingEnabled: boolean;
+  templateSupports: boolean;
+  lineRejected: boolean;
+}): boolean {
+  return input.hasTransparentPrompt && input.settingEnabled && input.templateSupports && !input.lineRejected;
+}
+
+/** 本次任务是否走模型侧透明底（读用户设置 + 当前线路模板 + 否决集合） */
+export function resolveTransparentBackground(cfg: ApiConfig | undefined, task: ImageTask): boolean {
+  return shouldUseTransparentBackground({
+    hasTransparentPrompt: !!task.transparentPrompt,
+    settingEnabled: configState.cutout?.transparentBackground === true,
+    // 用与 generateImage 同一个模板解析函数：存量通道 adapter 是空串时，实际请求按协议兜底到
+    // openai-image，能力判定必须看到同一个模板（否则开关打开也永远不生效）。
+    templateSupports: cfg ? resolveImageTemplate(cfg).supportsTransparentBackground === true : false,
+    lineRejected: transparentBackgroundRejected(cfg),
+  });
+}
+
+/** 线路忽略透明底参数时的**唯一一次**告警（带可执行修复建议）+ 记入否决集合 */
+function warnTransparentUnsupported(
+  cfg: ApiConfig | undefined,
+  log: (ev: PipelineEvent) => void,
+  detail: string,
+): void {
+  const key = transparentLineKey(cfg);
+  if (key && transparentUnsupportedLines.has(key)) return;
+  if (key) transparentUnsupportedLines.add(key);
+  logger.warn("images", "线路不支持透明底，回退绿幕 + 色度键", {
+    base: cfg?.baseUrl,
+    model: cfg?.model,
+    detail,
+  });
+  log({
+    step: "图像",
+    message: `当前图像线路「${cfg?.model ?? "未配置"}」不支持透明底：${detail}，`
+      + "已自动回退绿幕 + 本地抠图。本次运行后续图片直接走绿幕路径（重启后仍会先试一张；不需要的话可在「API 配置」页关掉「立绘透明底」开关）",
+    level: "warn",
+    at: Date.now(),
+  });
+}
+
+/** 只把明确拒绝透明底相关参数的 400 当作能力缺失，其他错误维持原有处理。 */
+function rejectsTransparentParameter(status: number | undefined, message: string): boolean {
+  return status === 400
+    && /\b(?:background|output_format)\b/i.test(message)
+    && /unknown|unrecognized|unexpected|unsupported|not\s+(?:supported|allowed|permitted)|does\s+not\s+support|supported\s+values|不支持|未知参数|未识别|不允许/i.test(message);
+}
+
 export async function ensureCutout(
   path: string,
   task: ImageTask,
@@ -1597,7 +1772,15 @@ export async function ensureCutout(
       return path;
     }
     const b64 = await tauri.readFileBase64(path);
-    if (await tauri.hasTransparency(b64)) return path;
+    // 已带透明通道（模型侧透明底 / 用户素材本身就是透明 PNG）→ 不重复抠图。
+    // 判据走 tauri.hasTransparency（桌面 Rust has_transparency 与网页 webHasTransparency 同口径，
+    // 见 tests/unit-transparency-parity.ts），三端一致。
+    if (await tauri.hasTransparency(b64)) {
+      if (task.transparentPrompt) {
+        log({ step: "图像", message: `图片已带透明通道，跳过本地抠图：${task.usage}`, level: "info", at: Date.now() });
+      }
+      return path;
+    }
     // 抠图方式=色度键：跳过 AI 模型直走色度键；=AI 优先：先试 AI，失败降级色度键
     const aiResult = mode === "ai" ? await tryAiCutout(b64, task, log) : null;
     if (aiResult) {
@@ -1729,6 +1912,11 @@ interface ImageRunOptions {
    * 默认值写在执行侧而不是各调用方，结构上消除「某个调用方忘了传」。
    */
   negativePrompt?: string;
+  /**
+   * 内部开关（透明底回退用，产品路径不要传）：true = 本次不走模型侧透明底，直接用绿幕提示词。
+   * 回退递归调用时传 true，避免「回退 → 又走透明底 → 又被忽略」的递归。
+   */
+  noTransparentBackground?: boolean;
   /** 生成失败重试次数（默认 3 次，含首次；网络/临时错误自动重试） */
   retryCount?: number;
   /**
@@ -1746,6 +1934,7 @@ interface ImageRunOptions {
 
 interface ImageReferenceResolutionContext {
   outputDir: string;
+  imageCacheDir?: string;
   visualBible?: ProjectVisualBible;
   figureBase?: Record<string, string>;
   styleAnchorPath?: string;
@@ -1784,44 +1973,30 @@ export async function resolveImageTaskReferences(
   const characterDerivative = task.kind === "figure" || task.kind === "action";
 
   if (task.refFromTask) {
-    const generatedPath = context.figureBase?.[task.refFromTask];
-    let identity: ImageReference | null = null;
-    if (generatedPath) {
-      try {
-        identity = await fileReference(generatedPath, "identity", `Generated identity for ${task.id}`);
-      } catch (e) {
-        // 参考图文件缺失（上游任务被尺寸校验删除/上轮失败/中断）：不硬失败，降级到视觉守门图或纯文本生图，
-        // 避免一个依赖失败拖垮整批任务（曾出现 20+ 任务连环 REFERENCE_MISSING）。
-        logger.warn("images", "生成的参考图缺失，尝试降级", {
-          task: task.id,
-          refFromTask: task.refFromTask,
-          error: e instanceof Error ? e.message : String(e),
-        });
-      }
+    let generatedPath = context.figureBase?.[task.refFromTask];
+    if (!generatedPath && context.imageCacheDir && task.characterId) {
+      const referenceName = task.refFromTask === task.characterId
+        ? `figure_${sanitizeId(task.characterId)}_normal.png`
+        : task.refFromTask === `${task.characterId}_threeview`
+          ? `threeview_${sanitizeId(task.characterId)}.png` : undefined;
+      if (referenceName) generatedPath = (await cacheHit(context.imageCacheDir, referenceName)) ?? undefined;
     }
-    if (!identity && bibleCharacter) {
-      // 换装任务优先引用该服装的独立三视图锚点（保证换装后身份/服装一致）；
-      // B72：锚点文件读取失败（被删/损坏）时回退默认装三视图再试，而不是直接让任务失败。
-      const costumeSheet = task.costume ? bibleCharacter.costumeSheets?.[task.costume] : undefined;
-      const candidates: { path: string; label: string }[] = [];
-      if (costumeSheet?.threeViewPath) candidates.push({ path: costumeSheet.threeViewPath, label: `costume ${task.costume}` });
-      candidates.push({ path: bibleCharacter.threeViewPath, label: "default three-view" });
-      for (const candidate of candidates) {
-        try {
-          identity = await fileReference(
-            visualBibleArtifactCachePath(context.outputDir, candidate.path),
-            "identity",
-            `Approved identity for ${task.characterId} (${candidate.label})`,
-          );
-          break;
-        } catch (e) {
-          logger.warn("images", "视觉守门参考图缺失", {
-            task: task.id,
-            characterId: task.characterId,
-            fallback: candidate.label,
-            error: e instanceof Error ? e.message : String(e),
-          });
-        }
+    let identity: ImageReference | null = null;
+    const costumeSheet = task.costume ? bibleCharacter?.costumeSheets?.[task.costume] : undefined;
+    // A cached default outfit must not override the costume sheet the user approved.
+    const candidates = [
+      ...(costumeSheet?.threeViewPath ? [visualBibleArtifactCachePath(context.outputDir, costumeSheet.threeViewPath)] : []),
+      ...(generatedPath ? [generatedPath] : []),
+      ...(bibleCharacter ? [visualBibleArtifactCachePath(context.outputDir, bibleCharacter.threeViewPath)] : []),
+    ];
+    for (const candidate of new Set(candidates)) {
+      try {
+        identity = await fileReference(candidate, "identity", `Identity for ${task.id}`);
+        break;
+      } catch (e) {
+        logger.warn("images", "人物参考图缺失，尝试下一个身份来源", {
+          task: task.id, path: candidate, error: errMsg(e),
+        });
       }
     }
     if (identity) references.unshift(identity);
@@ -1971,6 +2146,7 @@ export function fitImagePrompt(prompt: string, maxChars: number): string {
 
 interface ImageArtifactMeta {
   v: 1;
+  identityFingerprint?: string;
   adapter: string | null;
   model: string | null;
   seed: number | null;
@@ -1980,6 +2156,13 @@ interface ImageArtifactMeta {
   promptVersion: number;
   width: number;
   height: number;
+  /**
+   * 本次是否请求了模型侧透明底：开关一开一关会让**同一文件名**的缓存图含义完全不同
+   * （绿幕底 vs 透明底），而提示词正文不进 meta，只靠负面词差异兜不住
+   * （用户自定义了不含「纯色背景」词的负面词时，切开关就不会失效）。
+   * 存量 meta 无此字段 = false（旧行为），与开关关闭时一致，不误伤存量缓存。
+   */
+  transparent?: boolean;
 }
 
 /** 分镜提示词约束版本：① 单幅整屏插画硬约束 ② 重复角色固定外貌 ③ 走参考图 edit。
@@ -2029,7 +2212,12 @@ export function cgFallbackPromptBody(scene: { location?: string; atmosphere?: st
 }
 
 /** 本次任务对应的生成参数摘要（不写入 prompt：调用方可能只改反馈词，内容复用由调用方决定） */
-function imageMetaForTask(task: ImageTask, cfg: ApiConfig | undefined, negativePrompt: string | undefined): ImageArtifactMeta {
+function imageMetaForTask(
+  task: ImageTask,
+  cfg: ApiConfig | undefined,
+  negativePrompt: string | undefined,
+  transparent = false,
+): ImageArtifactMeta {
   return {
     v: 1,
     adapter: cfg?.adapter ?? null,
@@ -2039,10 +2227,30 @@ function imageMetaForTask(task: ImageTask, cfg: ApiConfig | undefined, negativeP
     promptVersion: task.promptVersion ?? 0,
     width: task.width,
     height: task.height,
+    transparent,
   };
 }
 
-function imageMetaMatches(meta: ImageArtifactMeta, expected: ImageArtifactMeta): boolean {
+/**
+ * 期望的旁路参数摘要：**除 runImageTask 自身以外**所有拿 meta 判「这张图还算不算数」的地方都必须走这里
+ * （单章裁剪 expectedCharacterMetas / 物品、generateImages 的缓存命中扫描）。
+ *
+ * 为什么必须收口：`transparent` 标记与负面词都随「本次是否走透明底」变化（见 runImageTask 的 transparentBg），
+ * 而这些扫描若按 transparent=false + 原负面词去比对，一张**刚生成好的透明底图**会被判成
+ * 「生成参数不一致」→ 重新生成——恰好把该功能想省下的那次付费调用又原样烧回去，
+ * 而且日志里只会看到一句「参数不一致」，看不出是判定口径分叉。
+ * （导出供单测直接断言「盘上 meta == 扫描期望值」。）
+ */
+export function expectedImageMetaForTask(
+  task: ImageTask,
+  cfg: ApiConfig | undefined,
+  negativePrompt: string | undefined,
+): ImageArtifactMeta {
+  const transparent = resolveTransparentBackground(cfg, task);
+  return imageMetaForTask(task, cfg, effectiveNegative(task, negativePrompt, transparent), transparent);
+}
+
+export function imageMetaMatches(meta: ImageArtifactMeta, expected: ImageArtifactMeta): boolean {
   return meta.v === expected.v
     && meta.adapter === expected.adapter
     && meta.model === expected.model
@@ -2053,19 +2261,54 @@ function imageMetaMatches(meta: ImageArtifactMeta, expected: ImageArtifactMeta):
     // 期望值没有负面词（如背景/CG，且用户未配置）时不比较，避免单素材重生成后的旧缓存被误判参数不符而重复付费；
     // 期望值有负面词时必须一致：人物任务现在带「防半身/裁切」构图负面词，旧的无负面词记录必须视为未命中重画。
     && (expected.negativePrompt === null || meta.negativePrompt === expected.negativePrompt)
+    // 透明底：只有「本次需要透明底，而缓存按非透明底生成」才失效重画——
+    // 反向（缓存按透明底请求生成、本次线路已被实测否决/开关关闭）不构成失效：
+    // 该图要么 API 直接回执了 alpha、要么已过本地抠图，产物始终可用，把它作废只会白烧一次付费调用
+    // （实测案例：一次运行中途的否决记录/开关翻转曾让另一运行的 44 张已付费图整批判废重画）。
+    && !((expected.transparent ?? false) === true && (meta.transparent ?? false) === false)
     && meta.width === expected.width
     && meta.height === expected.height;
 }
 
 /** 命中校验：无 meta（旧缓存）视为命中以兼容存量；meta 参数不一致 → 缓存作废重生成。 */
-async function cachedImageMetaMatches(path: string, expected: ImageArtifactMeta): Promise<boolean> {
+function identityReferenceFingerprint(references: ImageReference[]): string {
+  const identities = references.filter((reference) => reference.role === "identity").map(rawReferenceBase64);
+  return contentHash64(JSON.stringify(identities));
+}
+
+export async function cachedImageMetaMatches(
+  path: string, expected: ImageArtifactMeta, references?: () => Promise<ImageReference[]>,
+): Promise<boolean> {
+  let meta: Partial<ImageArtifactMeta>;
   try {
     const { text } = await tauri.readTextFile(`${path}.meta.json`);
-    const meta = JSON.parse(text) as Partial<ImageArtifactMeta>;
-    if (meta?.v !== 1) return true;
-    return imageMetaMatches(meta as ImageArtifactMeta, expected);
+    meta = JSON.parse(text) as Partial<ImageArtifactMeta>;
   } catch {
     return true;
+  }
+  if (meta?.v !== 1) return true;
+  if (!imageMetaMatches(meta as ImageArtifactMeta, expected)) {
+    // 期望透明底、而旧记录按非透明底生成的：**只有 transparent 这一个方向不一致**时（其余字段
+    // 必须逐项一致），若成品**实测已有真透明像素**（本次/历史运行中线路曾直接回执 alpha），
+    // 复用成品不再重画——透明开关统一翻转时，这批已付费图不该整批判废。
+    if ((expected.transparent ?? false) && !(meta.transparent ?? false)
+      && imageMetaMatches({ ...(meta as ImageArtifactMeta), transparent: true }, expected)) {
+      try {
+        const raw = await tauri.readFileBase64(path);
+        const stats = pngAlphaStats(raw);
+        if (stats.hasAlphaChannel && stats.decoded && !transparentBackgroundIgnored(stats)) return true;
+      } catch {
+        /* 读取/解析失败：按失效处理，走重画 */
+      }
+    }
+    return false;
+  }
+  if (meta.identityFingerprint === undefined) return true;
+  if (!references) return false;
+  try {
+    return meta.identityFingerprint === identityReferenceFingerprint(await references());
+  } catch {
+    return false; // A missing upstream identity must not validate a dependent image.
   }
 }
 
@@ -2078,28 +2321,28 @@ async function writeImageArtifactMeta(path: string, meta: ImageArtifactMeta): Pr
   }
 }
 
+async function retireImageCacheVariants(cacheDir: string, fileName: string, keepPath: string): Promise<void> {
+  const stem = stripImageExt(fileName);
+  const recoveryDir = `${cacheDir}/superseded`;
+  for (const ext of IMAGE_EXTS) {
+    const candidate = `${cacheDir}/${stem}.${ext}`;
+    if (candidate === keepPath) continue;
+    try {
+      if (!(await tauri.pathExists(candidate))) continue;
+      await moveToRecovery(candidate, recoveryDir);
+      const metaPath = `${candidate}.meta.json`;
+      if (await tauri.pathExists(metaPath)) await moveToRecovery(metaPath, recoveryDir);
+    } catch (error) {
+      logger.warn("images", "旧格式图片缓存回收失败", { path: candidate, error: errMsg(error) });
+    }
+  }
+}
+
 /* ---------- B71：按真实字节签名修正扩展名 ----------
  * API 可能按内容而非请求 mime 返回 JPEG/WebP，旧实现固定按 mime 写 `.png`，
  * 落盘扩展名与内容不一致（`.png` 装 JPEG），WebView/游戏引擎按扩展名解码会失败。 */
 
 /** 按 base64 字节魔数识别真实图片格式（PNG/JPEG/WebP/GIF）；识别不出返回 null。 */
-export function detectedImageExtension(dataB64: string): string | null {
-  try {
-    const head = dataB64.replace(/\s+/g, "").slice(0, 32);
-    const bytes = typeof Buffer !== "undefined"
-      ? new Uint8Array(Buffer.from(head, "base64"))
-      : Uint8Array.from(atob(head), (c) => c.charCodeAt(0));
-    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "png";
-    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "jpg";
-    if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46
-      && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return "webp";
-    if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return "gif";
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 /** 用真实字节签名改写文件扩展名；未知签名保持原扩展名（保底不破坏现有命名）。 */
 export function withDetectedExt(path: string, dataB64: string): string {
   const ext = detectedImageExtension(dataB64);
@@ -2132,14 +2375,35 @@ export async function runImageTask(
    * 下面所有内部引用都必须走这个变量，不能再读 opts.negativePrompt（否则两处口径又会分叉）。
    */
   const resolvedNegative = opts.negativePrompt ?? DEFAULT_NEGATIVE;
+  /**
+   * 本次是否走「模型侧透明底」：**一次性定死**（提示词、负面词、请求参数、回执校验、缓存 meta 全用它），
+   * 避免中途口径漂移——否决集合只在本任务回退时写入，本任务自身不再重算。
+   * noTransparentBackground 是回退递归调用带进来的内部开关（见下方回执校验）。
+   */
+  const transparentBg = opts.noTransparentBackground !== true && resolveTransparentBackground(cfg, task);
+  /** 本次真正用的提示词（透明底版 / 绿幕版二选一） */
+  const taskPrompt = transparentBg ? (task.transparentPrompt as string) : task.prompt;
+  /** 本次真正用的负面词（透明底模式下已剔掉「排除纯色背景」词） */
+  const taskNegative = effectiveNegative(task, resolvedNegative, transparentBg);
   const cacheDir = cacheDirFor(cacheRoot, "images");
   await tauri.mkdirAll(cacheDir);
   let path: string | null = null;
   let source = "";
   let resolvedReferences: ImageReference[] = [];
   let materialReference: ImageReference | undefined;
-  /** #1489：尺寸确实不符的旧缓存图——等新图成功写盘后再删，避免生成失败/中止时丢失既有成品 */
-  let staleCacheToRemove: string | null = null;
+  /**
+   * 本次是否**真的**把 background=transparent 发出去过：只有 generateImage 这条通道会带该参数，
+   * 编辑端点（/images/edits）与脸部合成不会。回执校验必须看这个标志而不是 transparentBg——
+   * 否则表情差分走编辑端点时（它根本没带参数）会被误判成「线路忽略了透明底」：
+   * 白告警一次、把该线路记入否决集合（污染本次运行后续所有图），还多烧一次回退重画。
+   */
+  let transparentRequested = false;
+  const fallbackFromTransparent = async (detail: string): Promise<string | null> => {
+    warnTransparentUnsupported(cfg, log, detail);
+    return runImageTask(cfg, task, cacheRoot, log, {
+      ...opts, force: true, noTransparentBackground: true,
+    });
+  };
 
   // 视觉守门三视图复用：角色三视图已在视觉守门确认过（approved）→ 直接复用其图，不重复生成。
   // 视觉守门流程已生成并确认 threeview_<id>.png，此处作为最终素材直接引用，避免每轮重生成。
@@ -2158,7 +2422,12 @@ export async function runImageTask(
   const cached = opts.force ? null : await cacheHit(cacheDir, task.fileName);
   if (cached) {
     // B69：旁路参数校验（模型/种子/负面词/尺寸）。无 cfg 时无法重新生成，跳过校验保持旧行为。
-    const metaOk = !cfg || await cachedImageMetaMatches(cached, imageMetaForTask(task, cfg, effectiveNegative(task, resolvedNegative)));
+    const metaOk = !cfg || await cachedImageMetaMatches(cached, imageMetaForTask(task, cfg, taskNegative, transparentBg),
+      () => resolveImageTaskReferences(task, {
+        outputDir: opts.outputDir ?? cacheRoot.replace(/[\\/]\.novel2vn[\\/]cache[\\/]?$/, ""),
+        imageCacheDir: cacheDir,
+        visualBible: opts.visualBible, figureBase: opts.figureBase, styleAnchorPath: opts.styleAnchorPath,
+      }));
     if (!metaOk) {
       logger.info("images", "缓存图生成参数（模型/种子/负面词/尺寸）与当前任务不一致，重新生成", {
         id: task.id,
@@ -2178,10 +2447,9 @@ export async function runImageTask(
         }
         logger.debug("images", "图像命中缓存", { id: task.id, fileName: task.fileName });
       } else {
-        // 尺寸确实不符：先重新生成，成功写盘后再删旧图——若本次生成失败/被中止，
+        // 尺寸确实不符：先重新生成，成品发布后再回收旧图——若本次生成失败/被中止，
         // 旧图仍在，缓存映射不会指向一个已被删除的文件。
         logger.info("images", "缓存图尺寸与要求不符，重新生成", { id: task.id, fileName: task.fileName, want: `${task.width}x${task.height}` });
-        staleCacheToRemove = cached;
         // 继续走下方生成分支（path 仍为 null）
       }
     } else {
@@ -2237,6 +2505,7 @@ export async function runImageTask(
         : task;
       resolvedReferences = await resolveImageTaskReferences(generationTask, {
         outputDir: opts.outputDir ?? cacheRoot.replace(/[\\/]\.novel2vn[\\/]cache[\\/]?$/, ""),
+        imageCacheDir: cacheDir,
         visualBible: opts.visualBible,
         figureBase: opts.figureBase,
         styleAnchorPath: opts.styleAnchorPath,
@@ -2276,7 +2545,7 @@ export async function runImageTask(
       }
       // 参考图增强：有参考图且配置了多模态模型时，先把参考图描述成文字合入提示词。
       // 只提取风格要素（色盘/线条/光影/笔触），不提取人物特征，避免风格参考图污染角色一致性。
-      let finalPrompt = task.prompt;
+      let finalPrompt = taskPrompt;
       if (opts.visionCfg?.apiKey && resolvedReferences.length && finalPrompt) {
         const referenceBlocks: string[] = [];
         for (const reference of resolvedReferences) {
@@ -2378,20 +2647,58 @@ export async function runImageTask(
         if (basePath && (await tauri.pathExists(basePath).catch(() => false))) {
           try {
             const baseB64 = await tauri.readFileBase64(basePath);
-            img = await editImageVariant(cfg!, {
-              prompt: expressionEditPrompt(task),
+            const editPrompt = expressionEditPrompt(task);
+            const variant = await editImageVariant(cfg!, {
+              prompt: editPrompt,
               imageB64: baseB64,
               imageMime: imageMimeForPath(basePath),
               width: task.width,
               height: task.height,
             });
-            edited = true;
-            log({
-              step: "图像",
-              message: `表情差分走编辑模式（只改表情，姿势/构图保持）：${task.usage}`,
-              level: "info",
-              at: Date.now(),
-            });
+            // #1612 编辑端点不带 background 参数：部分中转把透明底压成黑/白不透明图。
+            // 编辑路径不设 transparentRequested，透明底回执校验不会兜底——这种结果硬抠深色底
+            // 会吃掉深色衣物（与 Rust/Web 的 skip-dark 同因，实测差分腰下服装被抠空）。
+            // 首选修复：**绿幕基准重编辑**——把透明基准合成到纯绿底再编辑（编辑保身份、回执保留
+            // 绿底），落盘后由 ensureCutout 色度键抠绿（绿与深色衣物可分）；合成失败才退纯生图。
+            const variantStats = pngAlphaStats(variant.dataB64);
+            if (transparentBg && transparentBackgroundIgnored(variantStats)) {
+              const greenBase = compositeSolidColor(baseB64, [0, 255, 0]);
+              if (greenBase) {
+                const greenVariant = await editImageVariant(cfg!, {
+                  prompt: editPrompt,
+                  imageB64: greenBase,
+                  imageMime: "image/png",
+                  width: task.width,
+                  height: task.height,
+                });
+                img = { dataB64: greenVariant.dataB64, mime: greenVariant.mime };
+                edited = true;
+                logger.warn("images", "表情编辑回执丢失透明底，已用绿幕基准重编辑", { id: task.id });
+                log({
+                  step: "图像",
+                  message: `编辑回执不透明（硬抠会伤深色衣物），已用绿幕基准重编辑（保身份+色度键）：${task.usage}`,
+                  level: "warn",
+                  at: Date.now(),
+                });
+              } else {
+                logger.warn("images", "表情编辑回执丢失透明底，绿幕合成失败，回退生图", { id: task.id });
+                log({
+                  step: "图像",
+                  message: `编辑回执不透明且绿幕合成失败，改用透明底生图：${task.usage}`,
+                  level: "warn",
+                  at: Date.now(),
+                });
+              }
+            } else {
+              img = { dataB64: variant.dataB64, mime: variant.mime };
+              edited = true;
+              log({
+                step: "图像",
+                message: `表情差分走编辑模式（只改表情，姿势/构图保持）：${task.usage}`,
+                level: "info",
+                at: Date.now(),
+              });
+            }
           } catch (e) {
             logger.warn("images", "表情差分编辑模式失败，回退参考图生图", { id: task.id, error: errMsg(e).slice(0, 200) });
             log({
@@ -2458,14 +2765,22 @@ export async function runImageTask(
             references: resolvedReferences,
             size: `${task.width}x${task.height}`,
             seed: task.seed,
-            negativePrompt: effectiveNegative(task, resolvedNegative),
+            negativePrompt: taskNegative,
+            transparentBackground: transparentBg,
           });
+          // 只有这条通道真的把参数发出去了（编辑端点/脸部合成都不会带）：回执校验据此判定
+          transparentRequested = transparentBg;
           break;
         } catch (e) {
           // 已中止：不再做提示词改写/退避重试等任何后续（每次都是新的付费调用）
           if (aborted()) return null;
           const status = typeof (e as { status?: number }).status === "number" ? (e as { status?: number }).status : undefined;
           const rawMessage = e instanceof Error ? e.message : String(e);
+          const cls = classifyError(e, status);
+          if (transparentBg && cls !== "auth" && cls !== "content_moderation" && cls !== "aborted"
+            && rejectsTransparentParameter(status, rawMessage)) {
+            return fallbackFromTransparent(`服务端拒绝透明底参数（${rawMessage.slice(0, 160)}）`);
+          }
 
           // 提示词超长（如「prompt length must be less than 1500」）：按服务端上限压缩重试 1 次
           const limit = promptLimitFromError(rawMessage);
@@ -2493,8 +2808,6 @@ export async function runImageTask(
               at: Date.now(),
             });
           }
-
-          const cls = classifyError(e, status);
 
           // 线路不接受带参考图的请求：重试/改写都不会成功，静默丢参考图又会破坏角色一致性
           // → 直接失败并给出可执行的修复提示（重新探测该线路的图像能力 / 换线路）。
@@ -2620,6 +2933,27 @@ export async function runImageTask(
       // 多张叠加直接把项目目录撑爆，日志却显示"生成成功"。
       // 超限**记为失败项**（抛出，由调用方登记到失败清单可逐条重试），不落盘、不进映射。
       assertImageSizeWithinLimit(img.dataB64, task, opts.maxImageBytes);
+      // 在发布到正式缓存之前检查原始回执。回退失败或中止时，旧成品和元数据保持完整，
+      // 未通过透明底检查的候选图也不会被后续运行误当作无元数据的旧缓存。
+      if (transparentRequested) {
+        const stats = pngAlphaStats(img.dataB64);
+        if (transparentBackgroundIgnored(stats)) {
+          if (aborted()) {
+            const lineKey = transparentLineKey(cfg);
+            if (lineKey) transparentUnsupportedLines.add(lineKey);
+            // 已付费的在途结果必须保留，但未经透明底验证的候选图不能覆盖正式缓存。
+            const recoveryDir = `${cacheRoot}/unvalidated/images`;
+            await tauri.mkdirAll(recoveryDir);
+            const recoveryPath = `${recoveryDir}/${Date.now()}-${Math.random().toString(36).slice(2)}-${file}`;
+            await tauri.writeFileBase64(recoveryPath, img.dataB64);
+            log({ step: "图像", message: `已中止，未通过透明底校验的在途图片已单独保存：${recoveryPath}`, level: "warn", at: Date.now() });
+            return null;
+          }
+          return fallbackFromTransparent(`返回的图没有透明像素（颜色类型 ${stats.colorType ?? "非 PNG"}，alpha<250 像素占比 ${
+            stats.translucentRatio === null ? "未知" : `${(stats.translucentRatio * 100).toFixed(2)}%`
+          }）`);
+        }
+      }
       path = `${cacheDir}/${file}`;
       await tauri.writeFileBase64(path, img.dataB64);
       source = "AI 生成";
@@ -2630,27 +2964,35 @@ export async function runImageTask(
   if (path && (task.kind === "figure" || task.kind === "action" || task.kind === "item")) {
     path = await ensureCutout(path, task, log);
   }
-
   // 多模态自检：核对图片是否符合描述，不合格自动重生成 1 次（有参考图时一并核对角色/画风一致性）
+  // 自检提示词必须与**盘上那张图**同口径：回退绿幕后是绿幕图，拿透明底版提示词去核对必然误判。
+  const selfCheckPrompt = taskPrompt;
   if (path && opts.verifyCfg && source === "AI 生成" && !aborted()) {
     try {
       const b64 = await tauri.readFileBase64(path);
       const { ok, reason } = await verifyImage(
         opts.verifyCfg,
         b64,
-        `${task.usage}；${task.prompt}`,
+        `${task.usage}；${selfCheckPrompt}`,
         { references: resolvedReferences },
       );
       if (!ok) {
         log({ step: "图像", message: `自检未通过（自动重生成 1 次）：${task.usage}（${reason}）`, level: "warn", at: Date.now() });
-        const fixed = await runImageTask(cfg, { ...task, prompt: `${task.prompt}, IMPORTANT FIX: ${reason}` }, cacheRoot, log, {
+        // 修正后的提示词必须同时改**透明底版**：执行期只认 task.transparentPrompt，
+        // 只改 prompt 会让这次"修正重画"仍用原提示词（白烧一次且问题照旧）。
+        const fixedPrompt = `${selfCheckPrompt}, IMPORTANT FIX: ${reason}`;
+        const fixed = await runImageTask(cfg, {
+          ...task,
+          prompt: fixedPrompt,
+          ...(transparentBg ? { transparentPrompt: fixedPrompt } : {}),
+        }, cacheRoot, log, {
           ...opts,
           force: true,
           verifyCfg: undefined,
         });
         if (fixed) {
-          path = fixed;
-          source = "AI 生成（自检重生成）";
+          // 内层已完成抠图、缓存发布和元数据写入，保留最终图的实际生成参数。
+          return fixed;
         } else {
           log({ step: "图像", message: `自检重生成失败，保留原图：${task.usage}`, level: "warn", at: Date.now() });
         }
@@ -2685,15 +3027,16 @@ export async function runImageTask(
   }
 
   if (path) {
-    // #1489：新图已成功写盘——现在才删掉那张尺寸不符的旧缓存图（生成失败/中止时旧图仍在）
-    if (staleCacheToRemove && staleCacheToRemove !== path) {
-      await tauri.removePath(staleCacheToRemove).catch(() => {});
-      staleCacheToRemove = null;
-    }
     // B69：AI 生成结果写入旁路参数元数据（供下次命中校验）；用户素材拷贝不写，按旧缓存兼容处理。
     if (source.startsWith("AI 生成") && cfg) {
-      await writeImageArtifactMeta(path, imageMetaForTask(task, cfg, effectiveNegative(task, resolvedNegative)));
+      const meta = imageMetaForTask(task, cfg, taskNegative, transparentBg);
+      if (task.refFromTask || task.references?.length || task.kind === "figure" || task.kind === "action") {
+        meta.identityFingerprint = identityReferenceFingerprint(resolvedReferences);
+      }
+      await writeImageArtifactMeta(path, meta);
     }
+    // 成品发布后才回收旧格式，避免下次优先命中残留 PNG；失败时既有成品仍可恢复。
+    if (source !== "缓存") await retireImageCacheVariants(cacheDir, task.fileName, path);
     const prefix = source === "缓存" ? "[缓存] " : source.startsWith("用户素材") ? `[用户素材] ` : "";
     log({ step: "图像", message: `${prefix}${task.usage}${source.startsWith("用户素材") ? ` <- ${source.replace("用户素材 ", "")}` : ""}`, level: "success", at: Date.now() });
     logger.debug("images", "图像任务完成", { id: task.id, kind: task.kind, usage: task.usage, source, path });
@@ -2750,6 +3093,14 @@ export async function generateImages(
   const approvedBible = visualBible?.status === "approved" ? visualBible : undefined;
   const projectOutputDir = cacheRoot.replace(/[\\/]\.novel2vn[\\/]cache[\\/]?$/, "");
   const imageCacheDir = cacheDirFor(cacheRoot, "images");
+  const cachedFigures = (await readAssetMap(projectOutputDir)).figure;
+  const cachedReferencesFor = (task: ImageTask): Promise<ImageReference[]> => resolveImageTaskReferences(task, {
+    outputDir: projectOutputDir,
+    imageCacheDir,
+    visualBible: approvedBible,
+    figureBase: { ...cachedFigures, ...result.figure },
+    styleAnchorPath: !approvedBible && styleAnchor ? `${imageCacheDir}/anchor_style.png` : undefined,
+  });
   const visualBibleCacheMarker = `${imageCacheDir}/.visual-bible-fingerprint`;
   const approvedCacheBinding = approvedBible ? cacheBindingForBible(approvedBible) : undefined;
   const storedCacheBinding = approvedBible
@@ -2826,20 +3177,10 @@ export async function generateImages(
         return [];
       }
     };
-    const derivativeFileNames = (c: CharacterCard): string[] =>
-      builtCharacterTasks(c).map((t) => t.fileName).filter((n): n is string => !!n);
     const keepChars: CharacterCard[] = [];
     let skippedChars = 0;
     // B69：裁剪判定同时校验旁路参数 meta——模型/种子/负面词变化后旧缓存不算「已有成品」，
     // 否则单章模式会因"文件在"直接跳过构建，参数不匹配的旧图永远不重生成。
-    const expectedCharacterMetas = (c: CharacterCard): Map<string, ImageArtifactMeta> => {
-      const metas = new Map<string, ImageArtifactMeta>();
-      if (!cfg) return metas;
-      for (const t of builtCharacterTasks(c)) {
-        if (t.fileName) metas.set(t.fileName, imageMetaForTask(t, cfg, effectiveNegative(t, DEFAULT_NEGATIVE)));
-      }
-      return metas;
-    };
     for (const c of taskCards.characters) {
       const revised = !!approvedCacheBinding
         && storedCacheBinding?.characterRevisions[c.id] !== approvedCacheBinding.characterRevisions[c.id];
@@ -2857,12 +3198,11 @@ export async function generateImages(
       }
       // 只有三视图还不够：开启表情差分 / 切到完整档 / 新增服装动作后，
       // 缺的差分若因为"三视图存在"被一起裁掉，单章和队列都永远补不上。
-      const expectedMetas = expectedCharacterMetas(c);
       let complete = true;
-      for (const name of derivativeFileNames(c)) {
-        const hit = await cacheHit(imageCacheDir, name).catch(() => null);
-        const expected = expectedMetas.get(name);
-        if (!hit || (expected && !(await cachedImageMetaMatches(hit, expected)))) {
+      for (const task of builtCharacterTasks(c)) {
+        const hit = await cacheHit(imageCacheDir, task.fileName).catch(() => null);
+        const expected = cfg ? expectedImageMetaForTask(task, cfg, DEFAULT_NEGATIVE) : undefined;
+        if (!hit || (expected && !(await cachedImageMetaMatches(hit, expected, () => cachedReferencesFor(task))))) {
           complete = false;
           break;
         }
@@ -2882,8 +3222,8 @@ export async function generateImages(
       const itemTask = cfg
         ? buildImageTasks([], { title: "", characters: [], scenes: [], items: [it] }, { styleAnchor: false })[0]
         : undefined;
-        const expectedMeta = itemTask?.fileName ? imageMetaForTask(itemTask, cfg, effectiveNegative(itemTask, DEFAULT_NEGATIVE)) : null;
-      if (!hasItem || (expectedMeta && !(await cachedImageMetaMatches(hasItem, expectedMeta)))) keepItems.push(it);
+        const expectedMeta = itemTask?.fileName ? expectedImageMetaForTask(itemTask, cfg, DEFAULT_NEGATIVE) : null;
+      if (!hasItem || (expectedMeta && !(await cachedImageMetaMatches(hasItem, expectedMeta, () => cachedReferencesFor(itemTask!))))) keepItems.push(it);
       else skippedItems++;
     }
     if (skippedChars > 0 || skippedItems > 0) {
@@ -3094,7 +3434,7 @@ export async function generateImages(
     try {
       const c = await cacheHit(imageCacheDir, task.fileName);
       // B69：旁路参数 meta 不一致的旧缓存视为未命中（重生成）；无 meta 的存量缓存仍命中。
-      const metaOk = !!c && (!cfg || await cachedImageMetaMatches(c, imageMetaForTask(task, cfg, effectiveNegative(task, DEFAULT_NEGATIVE))));
+      const metaOk = !!c && (!cfg || await cachedImageMetaMatches(c, expectedImageMetaForTask(task, cfg, DEFAULT_NEGATIVE), () => cachedReferencesFor(task)));
       if (c && metaOk) {
         if (task.width > 0 && task.height > 0) {
           // #1498：三态判定必须显式收窄——字符串结果恒为真值，旧的 `(await …) ? c : null`

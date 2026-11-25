@@ -279,6 +279,8 @@ export interface VideoSuggestion {
 
 export interface ItemEvent {
   triggerIndex: number;
+  /** 剧本原句中的短语，用于识别代称以及同一道具的多次演出。 */
+  triggerText?: string;
   itemId: string;
   action: "obtain" | "exchange" | "show" | "key";
   description: string;
@@ -371,6 +373,13 @@ export interface ImageTask {
   bgChapters?: number[];
   characterId?: string;
   prompt: string;
+  /**
+   * 透明底版提示词（仅立绘/动作/物品/三视图这类原本强制绿幕的任务带）：
+   * 与 prompt 是**同一主体的两份背景变体**（绿幕 vs 模型侧透明底），二选一。
+   * 执行期按「用户开关 + 线路模板能力 + 该线路未被实测否决」挑一份，见 images.ts 的
+   * resolveTransparentBackground / backgroundVariants；缺省=该任务不需要透明底（背景/CG/分镜等）。
+   */
+  transparentPrompt?: string;
   references?: ImageReference[];
   emotion?: string;
   /** 该动作对应的角色动作 id（仅 kind=action） */
@@ -378,6 +387,8 @@ export interface ImageTask {
   /** 服装差分标识（figure 任务）：为该服装生成 normal 立绘 */
   costume?: string;
   refFromTask?: string;
+  /** Additional identity dependencies for scenes with several characters. */
+  refFromTasks?: string[];
   fileName: string;
   width: number;
   height: number;
@@ -396,6 +407,8 @@ export interface ImageTask {
    *  scene=立绘版 CG（与 shot 共用同一编辑实现，见 images.ts sceneEditPrompt）。
    *  三者都只在模型支持官方编辑端点时生效，否则/失败时自动回退参考图生图 */
   editVariant?: "expression" | "shot" | "scene";
+  /** User corrections kept separate from the full generation prompt for constrained edits. */
+  editInstructions?: string;
   /** 脸部局部合成差分（#1086，默认关闭）：true=按 rig.crop 裁脸重绘表情并合成回原图
    * （身体/alpha 冻结，合成后过 #1084 核验）；缺省/false 走现有整张生成旧路径 */
   faceComposite?: boolean;

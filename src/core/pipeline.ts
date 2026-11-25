@@ -58,7 +58,7 @@ import { setActiveAbortSignal, registerRunAbort, unregisterRunAbort } from "../a
 import { concurrencyFor } from "../stores/configMigration";
 import { voiceLibraryFor } from "../stores/config";
 import { setLlmConcurrency } from "../api/openaiCompatible";
-import { assertVisualBibleApprovalStatus, assertVisualBibleReadyForImages, ensureCostumeAnchors } from "./visualBible";
+import { assertVisualBibleApprovalStatus, assertVisualBibleReadyForImages, ensureCostumeAnchors, loadVisualBible } from "./visualBible";
 import { readAssetMap, updateAssetMap, backupAssetMap } from "./assetMap";
 import { parseChapterScript } from "./dataValidation";
 import { failedTaskIdentity, mutateFailedTasks } from "./failedTasks";
@@ -2612,6 +2612,8 @@ export class Pipeline {
         // 批准侧（VisualBiblePanel 的批准/刷新、stores/generate 的两处）全部用 projectState.novel
         // 即原文。这里此前传的是翻译后的 workingNovel，于是只要开了目标语言，指纹恒不相等 →
         // 每次跑图像都把用户批准好的守门刷成 stale 并抛错，重新批准也永远对不上（图像永远出不来）。
+        const latestBible = await loadVisualBible(input.outputDir);
+        if (latestBible.visualBible) input.visualBible = latestBible.visualBible;
         await assertVisualBibleReadyForImages(input.outputDir, input.visualBible, input.novel, cards!.characters);
         if (this.options.imageSelfCheck && !configIsUsable(input.vision, "vision")) {
           throw new Error("图像自检已启用，但图像识别 API 未配置或不可用；请先在 API 配置页完成配置");
@@ -2631,6 +2633,8 @@ export class Pipeline {
             () => this.aborted,
           );
           if (anchors.created || anchors.adopted || anchors.failed) {
+            const updatedBible = await loadVisualBible(input.outputDir);
+            if (updatedBible.visualBible) input.visualBible = updatedBible.visualBible;
             log({
               step: "图像",
               message: `换装三视图锚点补建完成：新建 ${anchors.created} 张${anchors.adopted ? `，免费认领 ${anchors.adopted} 张（上次未落盘的付费产物）` : ""}${anchors.failed ? `，失败 ${anchors.failed} 套（已回退默认装三视图）` : ""}`,

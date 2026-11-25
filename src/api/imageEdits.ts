@@ -1,5 +1,5 @@
 /**
- * GPT-Image 系的「编辑模式」通道（表情差分 / 图片小说分镜，2026-09-21）：
+ * GPT-Image 系的编辑通道（人物参考 / 表情差分 / 图片小说分镜）：
  * - 走官方 `POST /v1/images/edits`（multipart/form-data）：把已有图片当输入，按提示词产出新图。
  * - 通过 `tauri.http` 的 bodyBase64 直发二进制 multipart，Tauri 与网页版两条传输通用（无需 Rust 改动）。
  * - 仅用于 GPT Image 模型（`gpt-image-*` / `chatgpt-image-*`）；其他线路 `supportsImageEdits` 返回 false，
@@ -14,7 +14,7 @@
  */
 import type { ApiConfig, ImageReference } from "../core/types";
 import { headersFor, runWithImageLimit, withRetry } from "./openaiCompatible";
-import { rawReferenceBase64 } from "./providers";
+import { normalizeModelId, rawReferenceBase64, routeImageReferences } from "./providers";
 import { activeAbortSignal } from "./abort";
 import { joinApiPath, normalizeBaseUrl } from "./baseUrl";
 import { tauri } from "../utils/tauri";
@@ -22,7 +22,7 @@ import { b64decode, b64encode } from "../utils/base64";
 
 /** 是否支持官方编辑端点（GPT Image 家族）：与官方 SDK 的模型清单对齐 */
 export function supportsImageEdits(model: string | undefined): boolean {
-  const m = (model ?? "").trim().toLowerCase();
+  const m = normalizeModelId(model);
   return /^(gpt-image|chatgpt-image)/.test(m);
 }
 
@@ -43,7 +43,7 @@ const CRLF = "\r\n";
 //（本会话 #1565 展示单价、#1558 两个 stableHash 都栽在这上面）：将来只改一处、另一处漏改，
 // 而这是**防引号/CRLF 注入 multipart part** 的安全相关转义，漏改意味着注入防护出现缺口。
 // universal.ts 里那份是导出的、且 universal 不 import 本文件（已核，无环），故直接复用它，只留一份实现。
-import { escapeDispositionName } from "./universal";
+import { assertEncodedPayload, escapeDispositionName } from "./universal";
 
 function textBytes(text: string): Uint8Array {
   return new TextEncoder().encode(text);
@@ -139,6 +139,7 @@ async function postEditMultipart(
       }
       const b64 = parsed.data?.[0]?.b64_json;
       if (!b64) throw new Error(`编辑端点未返回图片（响应 ${text.slice(0, 160)}）`);
+      assertEncodedPayload(b64, mime);
       return { dataB64: b64, mime };
     },
     { retries: 4, signal },
@@ -163,6 +164,7 @@ export async function editImageVariant(
   req: EditImageVariantRequest,
   opts?: { signal?: AbortSignal },
 ): Promise<{ dataB64: string; mime: string }> {
+  routeImageReferences(cfg, [{ role: "identity", required: true, dataB64: req.imageB64, mime: req.imageMime }]);
   const format = req.outputFormat ?? "png";
   const boundary = makeBoundary();
   const body = buildEditMultipartFiles(
@@ -185,9 +187,6 @@ export async function editImageVariant(
   return { dataB64: out.dataB64, mime: out.mime };
 }
 
-/** 官方图片小说一致性两步法的输入上限（远低于 16，够覆盖同框角色数；超出的角色只能靠提示词锁定） */
-const MAX_EDIT_REFERENCE_IMAGES = 3;
-
 /**
  * 带参考图的编辑（图片小说分镜专用）：
  * 把已解析好的 identity 参考图作为 `image` / `image[]` 输入送进 /images/edits，按提示词产出**新场景**画面。
@@ -205,11 +204,11 @@ const MAX_EDIT_REFERENCE_IMAGES = 3;
  */
 export async function editImageWithReferences(
   cfg: ApiConfig,
-  req: { prompt: string; width: number; height: number; outputFormat?: "png" | "jpeg" | "webp" },
+  req: { prompt: string; width: number; height: number; outputFormat?: "png" | "jpeg" | "webp"; transparentBackground?: boolean },
   references: ImageReference[],
   opts?: { signal?: AbortSignal },
 ): Promise<{ dataB64: string; mime: string }> {
-  const files = references.slice(0, MAX_EDIT_REFERENCE_IMAGES).map((reference, index) => ({
+  const files = routeImageReferences(cfg, references).map((reference, index) => ({
     // 与上面单图编辑同一口径：扩展名必须跟**输入** MIME 一致。此前写死 .png，
     // 而 mime/bytes 用的是输入格式（视觉圣经接受 JPEG 上传）→ 发出
     // filename="ref1.png" + Content-Type: image/jpeg + JPEG 字节，按扩展名嗅探的中转会拒收，
@@ -229,6 +228,7 @@ export async function editImageWithReferences(
       size: `${req.width}x${req.height}`,
       n: "1",
       output_format: format,
+      ...(req.transparentBackground ? { background: "transparent" } : {}),
     },
     files,
   );

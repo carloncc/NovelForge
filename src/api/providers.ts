@@ -5,6 +5,7 @@ import type {
   ImageModelCapabilities,
   ImageReference,
 } from "../core/types";
+import { imageMimeForBase64 } from "../utils/mime";
 
 type ReferenceErrorCode = "REFERENCE_UNSUPPORTED" | "REFERENCE_MISSING";
 
@@ -153,7 +154,7 @@ function normalizedReferencePayload(reference: ImageReference): { payload: strin
   if (!payload) {
     throw new ReferenceImageError(`Reference role ${reference.role} has no image data`, "REFERENCE_MISSING");
   }
-  return { payload, mime: match?.[1] ?? reference.mime };
+  return { payload, mime: imageMimeForBase64(payload, match?.[1] ?? reference.mime) };
 }
 
 export function rawReferenceBase64(reference: ImageReference): string {

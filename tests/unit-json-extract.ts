@@ -37,6 +37,23 @@ async function main(): Promise<void> {
   // 尾随逗号修复仍有效
   assert((extractJson('{"a": 1,}') as { a: number }).a === 1, "尾随逗号应被修复");
 
+  // 推理模型把思考混在正文：成对 <think> 块应整块剥离后再解析
+  const withThink = `<think>\n用户要剧本 JSON，先想想结构……也许 {"scenes": []} 这样组织\n</think>\n${obj}`;
+  assert((extractJson(withThink) as { imagePrompt: string }).imagePrompt === "silver hair girl", "成对 <think> 块应剥离后解析");
+
+  // 未闭合 <think>（响应被截断在思考里）：其后无正文，应整体剪掉
+  let threwThink = false;
+  try {
+    extractJson(`<think>只有思考没有闭合 ${obj}`);
+  } catch {
+    threwThink = true;
+  }
+  assert(threwThink, "未闭合 <think> 应视作无正文并抛错");
+
+  // 思考里带半截 JSON 片段 + 真 JSON 在末尾：首个对象路径会切错，末位扫描应兜住
+  const mixedFragments = `先想想：我需要输出 {"scenes": [{"lines": [{"text": "示例"}]  这种结构\n好了，正式输出：\n{"imagePrompt": "silver hair girl", "threeViewPrompt": "turnaround"}`;
+  assert((extractJson(mixedFragments) as { imagePrompt: string }).imagePrompt === "silver hair girl", "思考含半截片段时应回退末位对象");
+
   console.log("=== json extract tests passed ===");
 }
 

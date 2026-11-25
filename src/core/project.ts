@@ -10,6 +10,8 @@ import { ConcurrencyLimiter } from "../utils/performance";
 import { brandUrl, brandFooterHtml } from "../utils/branding";
 import { extractAccentFromImage, hslOf, type AccentPair } from "./themeColors";
 import { safeSlice } from "../utils/text";
+import { isGeneratedVocalFileName } from "./vocalFileName";
+import { moveToRecovery } from "../utils/fileRecovery";
 
 interface AssembleInput {
   outputDir: string;
@@ -289,6 +291,10 @@ export async function assembleProject(input: AssembleInput): Promise<{ gameDir: 
   await copyAssets(input.assets, normalizedOutputDir);
 
   await copyBuiltinSe(normalizedOutputDir, input);
+  // 未引用配音清理（2026-10-21）：配音缓存键含音色指纹/语速 ⇒ 换音色或改语速就会换文件名，
+  // 旧音频留在 game/vocal 里成为死文件。实测一次换音色留下 186 个孤儿 / 9.1 MB，
+  // 且会随导出 zip 一起被打包。这里只**移动**到 .novel2vn/trash/vocal/（可恢复），不删除。
+  await pruneUnreferencedVocal(normalizedOutputDir, input.assets, (m) => input.log(m));
   await writeAppreciation(normalizedOutputDir, input, bgmMap);
   // 每部作品的主题样式（主题色变量 + 语言字体栈 + 入口常显标题 + 可访问性/窄屏）追加到 userStyleSheet 末尾
   await writeGameThemeCss(normalizedOutputDir, title, input.language ?? "zh_CN", accents);
@@ -411,6 +417,9 @@ async function writeAppreciation(outputDir: string, input: AssembleInput, bgmMap
     if (!file) continue;
     const owner = ownerOf(key);
     if (!owner) continue;
+    // #1614 三视图是生成参考图，不是可展示的"表情"——旧实现把它混进立绘序列，
+    // 鉴赏室表情下拉出现 "threeview" 且展示设定稿
+    if (owner.rest === "threeview") continue;
     if (seenFigures.has(`${owner.charId}/${file}`)) continue;
     seenFigures.add(`${owner.charId}/${file}`);
     const list = variantsByChar.get(owner.charId) ?? [];
@@ -420,18 +429,26 @@ async function writeAppreciation(outputDir: string, input: AssembleInput, bgmMap
     else list.push({ file, emotion: owner.rest });
     variantsByChar.set(owner.charId, list);
   }
-  const characters = input.cards.characters.map((c) => ({
-    id: c.id,
-    name: c.name,
-    clothing: c.clothing,
-    appearance: c.appearance,
-    isNpc: c.isNpc === true,
-    costumes: (c.costumes || []).map((ct) => ({ id: ct.id, name: ct.name })),
-    actions: (c.actions || []).map((a) => ({ id: a.id, name: a.name })),
-    emotions: c.emotions,
-    // 真实存在的立绘文件（页面据此生成下拉与序列；缺失文件不再盲拼 URL）
-    variants: variantsByChar.get(c.id) ?? [],
-  }));
+  // #1614 下拉选项只保留真实有图的：服装差分被预算裁成 0 张时，旧实现仍列出"守夜工装"等
+  // 选项 → 玩家选中必然提示"该组合不存在"。表情同理（只保留实际生成过的表情 + normal）。
+  const characters = input.cards.characters.map((c) => {
+    const variants = variantsByChar.get(c.id) ?? [];
+    const costumeIds = new Set(variants.map((v) => v.costume).filter((x): x is string => !!x));
+    const actionIds = new Set(variants.map((v) => v.action).filter((x): x is string => !!x));
+    const emotionIds = new Set(variants.map((v) => v.emotion).filter((e): e is string => !!e && e !== "threeview"));
+    return {
+      id: c.id,
+      name: c.name,
+      clothing: c.clothing,
+      appearance: c.appearance,
+      isNpc: c.isNpc === true,
+      costumes: (c.costumes || []).filter((ct) => costumeIds.has(ct.id)).map((ct) => ({ id: ct.id, name: ct.name })),
+      actions: (c.actions || []).filter((a) => actionIds.has(a.id)).map((a) => ({ id: a.id, name: a.name })),
+      emotions: (c.emotions || []).filter((e) => emotionIds.has(e)),
+      // 真实存在的立绘文件（页面据此生成下拉与序列；缺失文件不再盲拼 URL）
+      variants,
+    };
+  });
   // CG 按章节分组（chapter 从 1 计）；名称优先 CG 事件标题，其次场景地点，最后文件名
   const cgEntries = Object.entries(input.assets.cg);
   const seenCg = new Set<string>();
@@ -448,6 +465,16 @@ async function writeAppreciation(outputDir: string, input: AssembleInput, bgmMap
     });
   }
   cgs.sort((a, b) => a.chapter - b.chapter || compareGalleryFile(a.file, b.file));
+  // #1614 同名 CG 消歧：实拍 3 张 CG 都叫「北城墙顶」——画廊里完全无法区分。
+  // 同名时追加序号（「北城墙顶 · 2」）。
+  {
+    const used = new Map<string, number>();
+    for (const cg of cgs) {
+      const n = (used.get(cg.name) ?? 0) + 1;
+      used.set(cg.name, n);
+      if (n > 1) cg.name = `${cg.name} · ${n}`;
+    }
+  }
   // UI95：背景画廊（键为 scene.id，名称用场景地点，按章节筛选）
   const seenBg = new Set<string>();
   const bgs: Array<{ file: string; location: string; name: string; chapter: number }> = [];
@@ -490,6 +517,17 @@ async function writeAppreciation(outputDir: string, input: AssembleInput, bgmMap
     file: basename(p),
     name: basename(p).replace(/\.(mp3|ogg|wav|m4a|opus)$/i, ""),
   }));
+  // #1614 标题曲不在任何场景 bgmMap 里（Title_bgm 独立配置/自动挑选），旧实现导致鉴赏室漏掉标题曲
+  const explicitTitle = input.titleBgmFile && input.titleBgmFile.trim() && input.titleBgmFile.trim() !== "none"
+    ? input.titleBgmFile.trim()
+    : "";
+  const titleBgmFile = explicitTitle ? engineSafeFileName(explicitTitle) : (pickTitleBgm(bgmMap) ?? "");
+  if (titleBgmFile && !bgms.some((b) => b.file === titleBgmFile)) {
+    bgms.unshift({
+      file: titleBgmFile,
+      name: `${titleBgmFile.replace(/\.(mp3|ogg|wav|m4a|opus)$/i, "")}（标题）`,
+    });
+  }
   // UI97：写入作品语言（与 config.txt 的 Default_Language 同一口径），鉴赏室初始语言不再只看浏览器
   const data = { lang: input.language ?? "zh_CN", characters, cgs, bgs, bgms, shots };
   const js = `window.APPRECIATION_DATA = ${JSON.stringify(data)};\n`;
@@ -1075,11 +1113,52 @@ async function copyAssets(assets: RenderAssets, outputDir: string): Promise<void
 
 async function copyDirIfExists(src: string, dst: string): Promise<void> {
   try {
-    if (await tauri.pathExists(src)) {
-      await tauri.copyDirAll(src, dst);
-    }
+    // 网页端在复制时同步模板目录，提前检查未同步的子目录会跳过复制。
+    await tauri.copyDirAll(src, dst);
   } catch {
     /* skip missing */
+  }
+}
+
+/** 把 game/vocal 里「没有被任何 assets.vocal 引用」的音频移到 .novel2vn/trash/vocal/（可恢复）。
+ *
+ *  触发场景：换音色 / 改语速 / 改输出格式都会换缓存键（文件名含音色指纹与内容哈希），
+ *  旧文件因此不再被任何场景引用，但没有任何一步会清理它 —— 磁盘只增不减，
+ *  导出 zip 还会把这些死文件一起打进去（实测 194 个 / 9.1 MB）。
+ *  只移动不删除：用户手工放进 game/vocal 的素材（如自定义 se_*.wav）一律保留。 */
+async function pruneUnreferencedVocal(
+  outputDir: string,
+  assets: RenderAssets,
+  log: (message: string) => void,
+): Promise<void> {
+  const vocalDir = joinPath(outputDir, "game/vocal");
+  let entries: Array<{ name: string; isDir: boolean; size: number }>;
+  try {
+    entries = await tauri.listDir(vocalDir);
+  } catch {
+    return;
+  }
+  const referenced = new Set(
+    Object.values(assets.vocal ?? {}).map((p) => engineSafeFileName(basename(p)).toLowerCase()),
+  );
+  const trashDir = joinPath(outputDir, ".novel2vn/trash/vocal");
+  let moved = 0;
+  let bytes = 0;
+  for (const entry of entries) {
+    if (entry.isDir) continue;
+    const lower = entry.name.toLowerCase();
+    if (referenced.has(lower)) continue;
+    if (!isGeneratedVocalFileName(entry.name)) continue;
+    try {
+      await moveToRecovery(joinPath(vocalDir, entry.name), trashDir);
+      moved++;
+      bytes += entry.size ?? 0;
+    } catch {
+      /* 单个文件失败不影响组装 */
+    }
+  }
+  if (moved > 0) {
+    log(`清理未引用配音：${moved} 个 / ${(bytes / 1048576).toFixed(1)} MB 已移入 .novel2vn/trash/vocal/（可恢复）`);
   }
 }
 

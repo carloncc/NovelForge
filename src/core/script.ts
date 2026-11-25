@@ -20,7 +20,7 @@ import { safeSlice } from "../utils/text";
 import { tauri } from "../utils/tauri";
 import { scriptCacheRest, scriptPartFileName, scriptPartRest, scanScriptPartCache } from "./cache";
 import { loreContextForScript } from "./cards";
-import { sanitizeId } from "./render";
+import { findItemTriggerLine, sanitizeId } from "./render";
 import type { ApiConfig } from "./types";
 
 /**
@@ -47,7 +47,7 @@ interface ScriptModel {
     figures?: string[];
     bgm?: string;
     cg?: { title: string; description: string; imagePrompt: string };
-    itemEvents: { itemId: string; action: "obtain" | "exchange" | "show" | "key"; description: string }[];
+    itemEvents: { itemId: string; action: "obtain" | "exchange" | "show" | "key"; description: string; triggerText?: string }[];
     videoPoints?: {
       id: string;
       title: string;
@@ -152,8 +152,8 @@ const SYSTEM_PROMPT = `你是视觉小说编剧。根据小说章节文本与角
    {id: 短标识(如 op1、ch2_battle), title, description(一两句), videoPrompt(可直接用于 AI 视频生成平台的英文提示词：画面内容/运镜/时长/风格), durationSecs: 建议时长秒数}
    注意：视频只是"推荐位"，不要因为标记视频而删减 CG 或台词。推荐点对应场景必须有足够的动态画面描写。
 7. 物品事件 itemEvents：当剧情中出现"获得/交接/展示/使用重要物品"时，在该场景标记：
-   {itemId: 物品卡id, action: "obtain"|"exchange"|"show"|"key", description}
-   triggerIndex 我会在渲染时根据文本顺序自动对齐，你只需把 itemEvents 写在对应场景中。
+   {itemId: 物品卡id, action: "obtain"|"exchange"|"show"|"key", description, triggerText}
+   triggerText 从本场景 lines 中逐字摘录道具实际被使用或展示的短语，优先选包含道具动作的原句；一笔带过或没有位置的道具不标记。
    若原文包含地图/路线、任务委托、组织制度、货币器物等关键设定，可收录为物品卡（name/note 保留原文关键信息，不要概括掉细节）。
 8. 分支选择 choices（可选）：当剧情出现真正的"抉择时刻"（如留下/离开、相信/怀疑、帮助/旁观等影响角色关系的关键决定）时，
    在该场景写 choices 数组（按剧情需要可出现多处，不要强行加）：
@@ -616,19 +616,20 @@ function mapScriptScenes(model: ScriptModel, ctx: ScriptSceneContext): SceneJSON
       lines = r.lines;
     }
 
-    const rawItemEvents = s.itemEvents || [];
-    const itemEvents: ItemEvent[] = rawItemEvents.map((ie, j) => ({
-      // 均匀分布到场景时间轴（旧公式 j*2+1 与剧情无关，且多事件时被钳到最后一行堆叠）：
-      // 渲染端支持同一行多事件，这里保证事件按顺序散开。
-      // #1422：上界与渲染/校验同口径为 lineCount（==lineCount 为场景末尾事件）。
-      triggerIndex: clampItemTriggerIndex(
-        Math.floor(((j + 1) * lines.length) / (rawItemEvents.length + 1)),
-        lines.length,
-      ),
-      itemId: ie.itemId,
-      action: ie.action || "show",
-      description: ie.description || "",
-    }));
+    const itemEvents: ItemEvent[] = [];
+    for (const ie of s.itemEvents || []) {
+      const item = ctx.cards.items.find((card) => card.id === ie.itemId);
+      if (!item) continue;
+      const event: ItemEvent = {
+        triggerIndex: 0,
+        itemId: item.id,
+        action: ie.action || "show",
+        description: typeof ie.description === "string" ? ie.description : "",
+        triggerText: typeof ie.triggerText === "string" ? ie.triggerText.trim() : undefined,
+      };
+      const triggerIndex = findItemTriggerLine(lines, event, item.name);
+      if (triggerIndex !== undefined) itemEvents.push({ ...event, triggerIndex });
+    }
 
     let cgEvent: CgEvent | undefined;
     if (s.cg && !ctx.imageOnly) {
@@ -1328,7 +1329,26 @@ function demoScriptChapter(chapter: ChapterInfo, cards: ExtractionResult): Chapt
   const charMap = new Map<string, string>();
   for (const c of cards.characters) charMap.set(c.name, c.id);
 
-  const paragraphs = chapter.text.split(/\n{2,}/).filter((p) => p.trim());
+  // 书名 / 章节标题不是台词。
+  //
+  // 旧实现把它们当普通段落处理，于是 demo 产物第一屏是：
+  //   intro:第一章 黄昏的城门 …;        ← 标题卡（正确）
+  //   ; ---- 场景：星陨之城的守夜人（ ）----  ← 用书名开了一个空 location 的假场景
+  //   :【第一章 黄昏的城门】;           ← 章节名被当台词念一遍
+  //   :星陨之城的守夜人;                ← 书名被当台词念一遍
+  // 真实 LLM 管线不会出现（剧本由模型产出），只有 demo/无 key 首次体验会踩到——而那正是
+  // 「零配置第一印象」。这里在切段阶段就把标题行剔掉，并给场景名一个不会截断成半句话的兜底。
+  const headings = new Set([cards.title, chapter.title].flatMap((title) => {
+    const text = String(title ?? "").trim();
+    return text ? [text, `【${text}】`, `[${text}]`] : [];
+  }));
+  const paragraphs = chapter.text
+    .split(/\r?\n/)
+    .filter((line) => !headings.has(line.trim()))
+    .join("\n")
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean);
   const st: { current: SceneState | null; scenes: SceneState[] } = {
     current: null,
     scenes: [],
@@ -1348,6 +1368,14 @@ function demoScriptChapter(chapter: ChapterInfo, cards: ExtractionResult): Chapt
     st.scenes.push(st.current);
   };
 
+  // 场景名兜底：旧实现取段落首 10 字，于是注释里出现「林澈沉默片刻，接过了（ ）」这类**半句话**。
+  // 现在只在整段很短（≤10 字且不带句读）时才拿它当场景名，否则用幕序号。
+  const sceneLabel = (first: string): string => {
+    const label = first.replace(/[。！？…；：，、]+$/g, "").trim();
+    if (label && label.length <= 10 && !/[。！？…；，、]/.test(label)) return label;
+    return `第${st.scenes.length + 1}幕`;
+  };
+
   for (const p of paragraphs) {
     const first = p.split("\n")[0].trim();
     let match: SceneCard | null = null;
@@ -1364,9 +1392,9 @@ function demoScriptChapter(chapter: ChapterInfo, cards: ExtractionResult): Chapt
         switchScene(match, "");
       }
     } else if (!st.current) {
-      switchScene(match, first.slice(0, 10));
+      switchScene(match, sceneLabel(first));
     } else if (!inDialogue && st.current.lines.length > 8) {
-      switchScene(null, first.slice(0, 10));
+      switchScene(null, sceneLabel(first));
     }
 
     if (st.current) {
@@ -1383,7 +1411,10 @@ function demoScriptChapter(chapter: ChapterInfo, cards: ExtractionResult): Chapt
     switchScene(cards.scenes[0] || null, "未知地点");
   }
 
-  st.scenes[0].lines.unshift({ type: "narration", text: `【${chapter.title}】` });
+  // 章节标题卡只由渲染层输出（render.ts 的 `intro:<章节名>`）。
+  // 旧实现在这里又 unshift 一条 `【章节名】` 旁白，于是成品第一屏把章节名念了两遍
+  // （一次标题卡、一次旁白）；真实 LLM 管线没有这条，只有 demo 分支会重复 → 已删除。
+  // 注意：这里仍然要保证第一章至少有场景（下面已经兜过底）。
 
   const cgKeywords = ["血战", "魔潮", "钟声", "剑光", "嘶吼", "战斗", "之战", "战"];
   for (const sc of st.scenes) {

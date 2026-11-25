@@ -1,4 +1,5 @@
-import type { ChapterScript, CharacterCard, ItemCard, Line, SceneJSON } from "./types";
+/// <reference lib="es2022.intl" />
+import type { ChapterScript, CharacterCard, ItemCard, ItemEvent, Line, SceneJSON } from "./types";
 import { safeSlice } from "../utils/text";
 import { normalizeEmotionId } from "./emotions";
 import { normalizeEntityId } from "./ids";
@@ -332,31 +333,42 @@ function figureContainedHeightPx(figureSize = 1024): number {
  *  pivot 是舞台底边中点（引擎 addFigure: `pivot.set(0, stageHeight/2)`，容器基线 y=stageHeight/2），
  *  所以放大是**绕底边**进行：图顶被推到舞台上方的负坐标区，再整体下移 position.y。
  *
- *  几何推导（1024² 立绘、2560×1440 舞台，与 tests/unit-fix-render.ts 的断言一致）：
- *    contain 后图高 S₀ = min(2560/1024, 1440/1024)×1024 = 1440px，底边贴舞台底（y=1440）、顶边在 y=0。
- *    绕底边放大 k 倍 → 顶边移到 y = 1440 − 1440k；再下移 Δ → 顶边 y = 1440 − 1440k + Δ。
- *    scale 1.75 / Δ=350：顶边 = 1440−2520+350 = **−730**
- *      → 画面内可见高度 = 1440 + 730 = 2170px，可见比例 2170/2520 ≈ **43.3%**
- *      → 头顶落在画面上方 1 − 730/2520 ≈ **71%** 处（约从腰部往上）。
- *    scale 1.96 / Δ=518：顶边 = 1440−2822+518 = −864 → 可见 2304px → **32.7%**（胸像级近景）。
+ *  几何推导（1024² 立绘、2560×1440 舞台）——**引擎真实语义（实测修正）**：
+ *  addFigure 的 `pivot.set(0, stageHeight/2)` 在舞台**水平中线** y=720，不是底边（旧注释读错，
+ *  据此推出的 OFFSET_Y=350 让立绘顶部 190px 被推出屏幕上方 → 头顶被切掉约半截，用户实测报告）。
+ *  screenY(sy) = 720 + offsetY + (sy − 720)×scale：
+ *    scale 1.75 / Δ=580：头顶安全余量 = 720×1.75−720−580 = **−40px**（顶沿低于屏幕顶 40px，头完整）
+ *      → 可见素材区间 [0, 800]/1440 ≈ **55.6%**（头 → 膝盖以上）。
+ *    scale 1.96 / Δ=731：头顶安全余量 = −40px；可见 [0, 714]/1440 ≈ **49.6%**（胸像级近景）。
+ *  头顶不裁切的硬约束：offsetY ≥ 720×(scale − 1)（figureHeadSlackPx ≤ 0 锁定）。
  *
  *  旧注释按「1920×1080 舞台」推导出 57%，但引擎舞台是 2560×1440（常量 Qm），
  *  按真实几何重算后两档都**比注释更近**——数值本身是历史沿用的，这里只把推导改成事实
  *  （取景比声称的更近，属既有设计，改数值会连带影响所有既有产物的观感，故不动）。 */
 export const FIGURE_FRAMING_SCALE = 1.75;
-export const FIGURE_FRAMING_OFFSET_Y = 350;
+export const FIGURE_FRAMING_OFFSET_Y = 580;
 export const FIGURE_FRAMING_ZOOM_SCALE = 1.96;
-export const FIGURE_FRAMING_ZOOM_OFFSET_Y = 518;
+export const FIGURE_FRAMING_ZOOM_OFFSET_Y = 731;
 
 /** 可见比例（0–1）：1 表示整张立绘都在画面内。纯函数，供单测锁住上面的几何推导。
- *  放大是**绕底边**做的（pivot 在舞台底边中点），所以：
- *    放大后总高 = 原高 × scale；被推出画面顶部的高度 = 总高 − 原高 + offsetY；
- *    可见高度   = 总高 − 溢出量 = 原高 − offsetY。 */
+ *  引擎语义：screenY = mid + offsetY + (sy − mid)×scale（mid = 舞台中线 = contain 高的一半），
+ *  反解出屏幕上下沿对应的素材纵坐标，夹到 [0, contained] 取交集。 */
 export function figureVisibleRatio(scale: number, offsetY: number, figureSize = 1024): number {
   const contained = figureContainedHeightPx(figureSize);
-  const shown = contained - offsetY; // 原高减去下移量 = 仍留在画面内的部分
-  const total = contained * scale;
-  return Math.max(0, Math.min(1, shown / total));
+  const mid = contained / 2;
+  const syTop = (0 - mid - offsetY) / scale + mid;
+  const syBottom = (contained - mid - offsetY) / scale + mid;
+  const visibleTop = Math.max(0, syTop);
+  const visibleBottom = Math.min(contained, syBottom);
+  return Math.max(0, Math.min(1, (visibleBottom - visibleTop) / contained));
+}
+
+/** 头顶安全余量（舞台像素）：>0 表示立绘顶沿被推出屏幕顶部 → 切头；≤0 安全。
+ *  纯函数，供单测锁住「取景永不裁头」的硬约束。 */
+export function figureHeadSlackPx(scale: number, offsetY: number, figureSize = 1024): number {
+  const contained = figureContainedHeightPx(figureSize);
+  const mid = contained / 2;
+  return mid * scale - mid - offsetY;
 }
 
 /** 取景变换的 JSON（键顺序 scale→position 固定，便于产物 diff 与快照比对）。 */
@@ -423,13 +435,16 @@ export function detectSe(scene: SceneJSON): string | null {
   const hay = `${loc} ${atm} ${time}`;
   if (/雨|下雨|大雨|雷雨|暴雨|骤雨/.test(hay)) return "rain";
   if (/雷|闪电|轰鸣/.test(hay)) return "thunder";
-  if (/风声|呼啸|寒风|大风|狂风/.test(hay)) return "wind";
+  // #1614 风沙/金属环境（废土/沙漠题材实测：氛围全是"风把沙磨在铁皮上沙沙作响"，
+  // 旧词表只有"风声/呼啸/狂风"，导致整章零音效）
+  if (/风声|呼啸|寒风|大风|狂风|风沙|沙暴|飞沙|沙尘|沙沙作响|沙沙声/.test(hay)) return "wind";
   if (/战斗|打斗|激战|厮杀|搏斗|混战|战场|交锋/.test(hay)) return "battle";
   if (/拔刀|挥剑|拔剑|剑光|剑气|舞剑|仗剑|武器|刀光|兵刃/.test(hay)) return "sword";
   if (/敲门|推门|叩门|门环|开门|关门/.test(hay)) return "door";
   if (/脚步|脚步声|走廊|巷|小巷|逼近/.test(hay)) return "step";
   // tension 只看氛围词（地点/时间专名不触发）；「夜」需与阴森/紧张等词共现才算
-  if (/阴森|阴冷|紧张|危险|追杀|逃亡|悬念|寂静|恐怖/.test(atm)) return "tension";
+  // #1614 增补：死寂/压抑/诡异/不安/冷光（废土夜景实测词，旧表全漏）
+  if (/阴森|阴冷|紧张|危险|追杀|逃亡|悬念|寂静|恐怖|死寂|压抑|诡异|不安|冷光/.test(atm)) return "tension";
   return null;
 }
 
@@ -476,10 +491,7 @@ export function isDramatic(text: string): boolean {
   return false;
 }
 
-/** 长消息按句读拆成多条 WebGAL 消息（一屏一句，接近 galgame 节奏）。
- *  仅在「无配音」时拆分：有配音的台词保持单条，避免换页掐断语音。
- *  本阈值是「**一条消息**」的上限，比 textboxCharsPerLine()（一行）更严格是有意为之：
- *  拆得比一屏容量更细，读起来才是 galgame 的「一屏一句」节奏，也留出标点带来的余量。 */
+/** 短消息阈值：短句可整屏显示，无需进一步拆成独立的点击。 */
 export const MESSAGE_MAX_CHARS = 32;
 /** 非 CJK（英文等）阈值：按单词边界切。英文单词被空格分隔，nowrap 下 80 字符会折成 2 行，
  *  仍在 textboxVisibleLines() 之内（拉丁文单条不追求「一行一句」，故不与中文阈值对齐）。 */
@@ -505,25 +517,19 @@ function splitLatinMessage(t: string): string[] {
   return out.length ? out : [t];
 }
 
+const CJK_TEXT = /[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+const SENTENCE_END = /[。！？…；.!?;]/;
+const CLAUSE_END = /[，、：,:]/;
+const LINE_START_BLOCKED = /^[，、。！？…；：）】》」』”’％,.!?;:%)\]}]/;
+const LINE_END_BLOCKED = /[（【《「『“‘(\[{]$/;
+
 function splitUnvoicedMessage(text: string, voiced: boolean): string[] {
   const t = (text || "").trim();
   if (voiced || !t) return [t];
-  // 拉丁文本走单词边界；CJK 维持 48 字按句读拆分（一屏一句）
-  if (!/[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(t)) return splitLatinMessage(t);
-  const out: string[] = [];
-  let buf = "";
-  for (const ch of t) {
-    buf += ch;
-    if (/[。！？…；]/.test(ch) && buf.length > 0) {
-      out.push(buf.trim());
-      buf = "";
-    } else if (buf.length >= MESSAGE_MAX_CHARS) {
-      out.push(buf.trim());
-      buf = "";
-    }
-  }
-  if (buf.trim()) out.push(buf.trim());
-  return out.length ? out : [t];
+  if (!CJK_TEXT.test(t)) return splitLatinMessage(t);
+  if (t.length <= MESSAGE_MAX_CHARS) return [t];
+  const sentences = t.match(/[^。！？…；]*[。！？…；]+[」』”’）】》]*|[^。！？…；]+$/g);
+  return sentences?.map((sentence) => sentence.trim()).filter(Boolean) ?? [t];
 }
 
 /**
@@ -561,22 +567,44 @@ export function renderSpokenText(text: string, maxChars = TEXTBOX_PAGE_MAX_CHARS
 export const TEXTBOX_PAGE_MAX_CHARS = textboxCharsPerLine();
 export function paginateForTextBox(text: string, maxChars = TEXTBOX_PAGE_MAX_CHARS): string {
   const t = text || "";
-  if (t.length <= maxChars) return t;
-  const cjk = /[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(t);
-  const out: string[] = [];
-  let buf = "";
-  for (const ch of t) {
-    buf += ch;
-    const softBreak = cjk
-      ? /[。！？…；!?;]/.test(ch)
-      : /\s$/.test(buf) || /[.!?;]["')\]]?\s*$/.test(buf);
-    if ((softBreak && buf.length >= Math.floor(maxChars * 0.6)) || buf.length >= maxChars) {
-      out.push(buf.trim());
-      buf = "";
+  if (t.length <= maxChars || maxChars < 1) return t;
+  const language = inferWebgalLanguage(t).replace("_", "-");
+  const words = typeof Intl.Segmenter === "function"
+    ? [...new Intl.Segmenter(language, { granularity: "word" }).segment(t)]
+    : [];
+  const wordEnds = new Set(words.map(({ index, segment }) => index + segment.length));
+  const rows: string[] = [];
+  const rowBudget = Math.max(textboxVisibleLines(), Math.ceil(t.length / maxChars));
+  let start = 0;
+  while (t.length - start > maxChars) {
+    const limit = start + maxChars;
+    const remainingRows = rowBudget - rows.length - 1;
+    const min = Math.max(start + 1, t.length - remainingRows * maxChars);
+    const preferredMin = Math.max(min, start + Math.ceil(maxChars * 0.55));
+    let end = limit;
+    let best = 0;
+    for (let index = limit; index >= min; index--) {
+      const before = t[index - 1];
+      const after = t[index];
+      if (LINE_START_BLOCKED.test(after) || LINE_END_BLOCKED.test(before) || /[\uDC00-\uDFFF]/.test(after)) continue;
+      let score = 1;
+      if (index >= preferredMin) {
+        const beforeClosing = t.slice(start, index).replace(/[」』”’）】》"' )\]]+$/, "").slice(-1);
+        if (SENTENCE_END.test(beforeClosing)) score = 4;
+        else if (CLAUSE_END.test(before)) score = 3;
+        else if (/\s/.test(before) || wordEnds.has(index)) score = 2;
+      }
+      if (score > best) {
+        end = index;
+        best = score;
+        if (best === 4) break;
+      }
     }
+    rows.push(t.slice(start, end));
+    start = end;
   }
-  if (buf.trim()) out.push(buf.trim());
-  return out.length ? out.join("|") : t;
+  rows.push(t.slice(start));
+  return rows.join("|");
 }
 
 /**
@@ -608,26 +636,21 @@ function isActionTagNarration(text: string): boolean {
 }
 
 
-function renderItemEvent(scene: SceneJSON, idx: number, opts: RenderOptions, itemById?: Map<string, ItemCard>): string[] {
-  const ev = scene.itemEvents[idx];
-  if (!ev) return [];
-  const item = itemById?.get(ev.itemId) ?? opts.items.find((i) => i.id === ev.itemId);
-  const file = opts.assets.item[ev.itemId];
-  const name = comment(item?.name || ev.itemId);
-  const desc = esc(ev.description || item?.appearance || "道具出现");
-  const safeItemId = sanitizeId(ev.itemId);
-  const out: string[] = [];
-  out.push(`; ---- 物品演出：${name} ----`);
-  // 图片小说模式无立绘舞台：物品图标演出（changeFigure -id=item_*）跳过，只保留文字卡
-  const iconEnabled = file && opts.mode !== "imageOnly";
-  if (iconEnabled) {
-    out.push(`changeFigure:${getBaseName(file)} -id=item_${safeItemId} -next;`);
+/** 旧缓存按场景长度分配道具触发点。用台词原文校准，旧索引只用于区分同一件道具的多次出现。 */
+export function findItemTriggerLine(lines: Line[], event: ItemEvent, itemName: string): number | undefined {
+  for (const source of [event.triggerText, event.description, itemName]) {
+    const phrase = typeof source === "string" ? source.trim().toLowerCase() : "";
+    if (!phrase) continue;
+    let nearest: number | undefined;
+    for (const [index, line] of lines.entries()) {
+      if (!line.text?.toLowerCase().includes(phrase)) continue;
+      if (nearest === undefined || Math.abs(index - event.triggerIndex) < Math.abs(nearest - event.triggerIndex)) {
+        nearest = index;
+      }
+    }
+    if (nearest !== undefined) return nearest;
   }
-  out.push(`intro:「${esc(item?.name || ev.itemId)}」|${desc} -hold -backgroundColor=rgba(0,0,0,0.45);`);
-  if (iconEnabled) {
-    out.push(`changeFigure:none -id=item_${safeItemId} -next;`);
-  }
-  return out;
+  return undefined;
 }
 
 export function renderChapter(
@@ -903,10 +926,10 @@ export function renderChapter(
       if (opts.introCard !== false && char && !opts.seenCharacters?.has(effCharId)) {
         opts.seenCharacters?.add(effCharId);
         const parts = [`【${esc(char.name)}】`];
-        if (char.appearance) parts.push(esc(char.appearance));
-        if (char.personality) parts.push(esc(char.personality));
+        if (char.appearance) parts.push(char.appearance);
+        if (char.personality) parts.push(char.personality);
         for (const seg of splitUnvoicedMessage(parts.join(" "), false)) {
-          out.push(`:${esc(seg)};`);
+          out.push(`:${renderSpokenText(seg)};`);
         }
       }
       const name = escName(char?.name || effCharId || "???");
@@ -924,14 +947,11 @@ export function renderChapter(
       // 旁白同样带配音，避免整段静默；超长旁白与对话同口径按句拆段配音
       const narVocalFile = vocalFor(scene, idx);
       const narVocalArg = narVocalFile ? ` -vocal=${getBaseName(narVocalFile)}` : "";
-      // B75：分段与配音阶段统一按「原始 line.text」切（voice.ts 同公式），
-      // 渲染时再对每段单独加「」——旧实现先加引号再分段，_pN 段首/段尾多出引号，
-      // 与配音任务的文本哈希对不上（长独白语音错位/无法复用）。
-      const wrapMonologue = (s: string): string => {
-        if (!line.monologue) return s;
-        const trimmed = s.trim();
-        return /^「.*」$/.test(trimmed) ? trimmed : `「${trimmed}」`;
-      };
+      // B75：分段与配音阶段统一按「原始 line.text」切（voice.ts 同公式）。
+      // #1614 内心独白不再用「」包裹：第一人称小说里剧本常把动作叙事误标 monologue，
+      // 加引号后会被读作"无名对白"（实测：64 行"我数完把铁钉按了按"这类动作旁白被包成对白）。
+      // WebGAL 无行内样式，宁可不做视觉区分，也不制造假对白；对话文本自带的「」原样保留。
+      const wrapMonologue = (s: string): string => s;
       const narParts = splitLineForSpeech(line.text);
       if (narParts.length > 1) {
         narParts.forEach((seg, si) => {
@@ -951,7 +971,9 @@ export function renderChapter(
 
   for (const scene of chapter.scenes) {
     out.push("");
-    out.push(`; ---- 场景：${comment(scene.location)}（${comment(scene.atmosphere)} ${comment(scene.time)}）----`);
+    // 场景注释：atmosphere/time 都为空时不输出空的「（ ）」（demo / 无 LLM 分支会出现）
+    const sceneMeta = [comment(scene.atmosphere), comment(scene.time)].filter(Boolean).join(" ").trim();
+    out.push(`; ---- 场景：${comment(scene.location)}${sceneMeta ? `（${sceneMeta}）` : ""}----`);
 
     // 影调滤镜 + 视频黑边（1459：已核实引擎 4.6.3 语义）。
     // filmMode 并不是「电影黑边」：它 setStage("enableFilm")，只有两处消费——① 视频覆盖层 letterbox
@@ -1158,37 +1180,65 @@ export function renderChapter(
     // 图片小说模式没有立绘舞台，CG 演出整块跳过；分镜已承担画面切换。开场 CG 只在 trigger<=0 时播。
     if (cgTrigger <= 0) emitCg();
 
-    // 同一触发行支持多个物品事件：旧实现每个索引只保留第一个，多事件时后续事件被静默丢弃
-    const eventIdxsByTrigger = new Map<number, number[]>();
-    scene.itemEvents.forEach((ev, i) => {
-      const arr = eventIdxsByTrigger.get(ev.triggerIndex) ?? [];
-      arr.push(i);
-      eventIdxsByTrigger.set(ev.triggerIndex, arr);
-    });
+    const propsByLine = new Map<number, Map<string, string>>();
+    if (!imageOnly) {
+      for (const event of scene.itemEvents) {
+        const file = opts.assets.item[event.itemId];
+        if (!file) continue;
+        const line = findItemTriggerLine(scene.lines, event, itemById.get(event.itemId)?.name ?? "");
+        if (line === undefined) continue;
+        const props = propsByLine.get(line) ?? new Map<string, string>();
+        props.set(`item_${sanitizeId(event.itemId)}`, getBaseName(file));
+        propsByLine.set(line, props);
+      }
+    }
+
+    /** 道具特写（cut-in）：galgame 惯例——放大居中 + 背景虚化压暗，而不是缩小成小图标飘在舞台上。
+     *  旧实现（scale 0.2、固定在舞台顶部 x=260/y=90、只出现一句就消失）被用户直指"出现得不合适"。 */
+    let itemCutin: { ids: string[]; dismissAt: number } | null = null;
+    const dismissItemCutin = (): void => {
+      if (!itemCutin) return;
+      for (const id of itemCutin.ids) out.push(`changeFigure:none -id=${id} -next;`);
+      out.push(`setTransform:{"blur":0,"brightness":1} -target=bg-main -duration=300 -next;`);
+      itemCutin = null;
+    };
 
     scene.lines.forEach((line, i) => {
       if (imageOnly) emitDueShots(i);
       // 1453：CG 按 triggerIndex 在台词流中触发（开场已播的不重复）。
       if (!imageOnly && cgFile && !cgEmitted && cgTrigger === i) emitCg();
-      const evIdxs = eventIdxsByTrigger.get(i);
-      if (evIdxs) {
-        for (const evIdx of evIdxs) out.push(...renderItemEvent(scene, evIdx, opts, itemById));
-      }
-      // 动作标签旁白（X说/叹气道：）不独立成行，吸收为下句对话的说话人/情绪线索
+      // 道具特写停留约 2 句：在触发句的下一句渲染完（即再下一句开头）收起
+      if (itemCutin && i >= itemCutin.dismissAt) dismissItemCutin();
+      const props = propsByLine.get(i);
+      // 保留已配音或包含道具演出的引语旁白，避免删掉原文动作及已生成的语音。
       const next = scene.lines[i + 1];
       if (line.type === "narration" && next?.type === "dialogue" && isActionTagNarration(line.text)) {
         const tagText = line.text.trim();
         const tagSpeaker = opts.characters.find((c) => tagText.includes(c.name));
         pendingTag = { speakerId: tagSpeaker?.id, emotion: emotionFromTag(tagText) };
-        return;
+        if (!props && !vocalFor(scene, i) && line.text.length <= TTS_SPEECH_MAX_CHARS) return;
+      }
+      if (props) {
+        // 连发道具事件：先收上一组特写
+        dismissItemCutin();
+        // 背景虚化（参考游戏 UI 惯例：放大展示道具时虚化背景、削减无关信息）→ 道具放大居中
+        out.push(`setTransform:{"blur":8,"brightness":0.55} -target=bg-main -duration=300 -next;`);
+        const size = props.size;
+        const spacing = size > 1 ? 420 : 0;
+        const scale = size > 1 ? 0.55 : 0.85;
+        [...props.entries()].forEach(([id, file], index) => {
+          const x = Math.round((index - (size - 1) / 2) * spacing);
+          const placement = JSON.stringify({ scale: { x: scale, y: scale }, position: { x, y: 0 } });
+          out.push(`changeFigure:${file} -id=${id} -next;`);
+          out.push(`setTransform:${placement} -target=${id} -duration=0 -next;`);
+        });
+        itemCutin = { ids: [...props.keys()], dismissAt: i + 2 };
       }
       renderLine(line, i, scene);
     });
+    // 场景末兜底：仍挂着的道具特写收起（避免虚化带进下一场景）
+    dismissItemCutin();
 
-    const lastEvIdxs = eventIdxsByTrigger.get(scene.lines.length);
-    if (lastEvIdxs) {
-      for (const evIdx of lastEvIdxs) out.push(...renderItemEvent(scene, evIdx, opts, itemById));
-    }
     // 1453：trigger 越界（>=lines.length）或 CG 从未触发，兜底在场景末播出，避免名场面丢失。
     if (!imageOnly && cgFile && !cgEmitted && cgTrigger >= scene.lines.length) emitCg();
 

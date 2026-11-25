@@ -276,7 +276,11 @@ export async function webListDir(path: string): Promise<FsEntry[]> {
   }
   const rel = path.slice(TEMPLATE_ROOT.length + 1);
   const node = await fetchTemplateNode(rel);
-  if (node?.kind === "dir") return node.entries;
+  if (node?.kind === "dir") {
+    const directory = path.replace(/\/+$/, "");
+    // 服务端返回模板内相对路径，文件操作需要虚拟文件系统中的完整路径。
+    return node.entries.map((entry) => ({ ...entry, path: `${directory}/${entry.name}` }));
+  }
   return vfs.vfsListDir(path);
 }
 
@@ -551,32 +555,34 @@ export function zipStreamScope(scope: {
 
   const addFile = async (path: string, data: Uint8Array, store: boolean): Promise<void> => {
     if (entries.length >= 65535) throw new Error("文件数超过 ZIP（非 zip64）上限 65535");
-    if (data.byteLength > MAX32) throw new Error(`单个文件超过 ZIP 4GB 上限：${path}`);
+    // emit 会转移 buffer，转移后原视图的 byteLength 变成 0。
+    const uncomp = data.byteLength;
+    if (uncomp > MAX32) throw new Error(`单个文件超过 ZIP 4GB 上限：${path}`);
     const name = encoder.encode(path);
     if (name.length > 65535) throw new Error(`文件名过长：${path}`);
     const canDeflate = !store && typeof CompressionStream !== "undefined";
     const method = canDeflate ? 8 : 0;
     const crc = crc32(data);
     const localOffset = offset;
-    // 本地文件头：bit3 = 数据描述符（压缩后尺寸未知），bit11 = UTF-8 名称
+    // 只有压缩后长度未知时才用数据描述符；直存条目在文件头声明尺寸。
     const header = new Uint8Array(30 + name.length);
     u32(header, 0, 0x04034b50);
     u16(header, 4, 20);
-    u16(header, 6, 0x0808);
+    u16(header, 6, canDeflate ? 0x0808 : 0x0800);
     u16(header, 8, method);
     u16(header, 10, 0);
     u16(header, 12, 0x0021); // 1980-01-01：0 日期会被部分解压工具判为非法
-    u32(header, 14, 0);
-    u32(header, 18, 0);
-    u32(header, 22, 0);
+    u32(header, 14, canDeflate ? 0 : crc);
+    u32(header, 18, canDeflate ? 0 : uncomp);
+    u32(header, 22, canDeflate ? 0 : uncomp);
     u16(header, 26, name.length);
     u16(header, 28, 0);
     header.set(name, 30);
     offset += header.length;
     emit(header);
 
-    let comp = data.byteLength;
-    if (method === 8) {
+    let comp = uncomp;
+    if (canDeflate) {
       comp = 0;
       const stream = new CompressionStream("deflate-raw");
       const writer = stream.writable.getWriter();
@@ -592,20 +598,21 @@ export function zipStreamScope(scope: {
         emit(value);
       }
       await pump;
-    } else if (data.byteLength > 0) {
+    } else if (uncomp > 0) {
       emit(data); // 转移文件字节，Worker 不保留副本
     }
     offset += comp;
-    // 数据描述符：签名 + crc + 压缩尺寸 + 原始尺寸
-    const dd = new Uint8Array(16);
-    u32(dd, 0, 0x08074b50);
-    u32(dd, 4, crc);
-    u32(dd, 8, comp);
-    u32(dd, 12, data.byteLength);
-    offset += dd.length;
-    emit(dd);
+    if (canDeflate) {
+      const dd = new Uint8Array(16);
+      u32(dd, 0, 0x08074b50);
+      u32(dd, 4, crc);
+      u32(dd, 8, comp);
+      u32(dd, 12, uncomp);
+      offset += dd.length;
+      emit(dd);
+    }
     if (offset > MAX32) throw new Error("项目超过 ZIP（非 zip64）4GB 上限");
-    entries.push({ name, method, crc, comp, uncomp: data.byteLength, offset: localOffset, executable: isExecutableEntry(path) });
+    entries.push({ name, method, crc, comp, uncomp, offset: localOffset, executable: isExecutableEntry(path) });
   };
 
   const finish = (): void => {
@@ -617,7 +624,7 @@ export function zipStreamScope(scope: {
       // 高字节 = 制作主机 OS（3=Unix）；仅脚本条目标注，权限位才生效
       u16(rec, 4, e.executable ? (3 << 8) | 20 : 20);
       u16(rec, 6, 20);
-      u16(rec, 8, 0x0808);
+      u16(rec, 8, e.method === 8 ? 0x0808 : 0x0800);
       u16(rec, 10, e.method);
       u16(rec, 12, 0);
       u16(rec, 14, 0x0021);
@@ -633,8 +640,8 @@ export function zipStreamScope(scope: {
       u32(rec, 38, e.executable ? 0o755 << 16 : 0);
       u32(rec, 42, e.offset);
       rec.set(e.name, 46);
-      emit(rec);
       cdSize += rec.length;
+      emit(rec);
     }
     offset += cdSize;
     const eocd = new Uint8Array(22);
@@ -1081,6 +1088,13 @@ export async function webCutoutImage(dataB64: string, threshold = 40): Promise<{
       if (x < w - 1) stack.push(idx + 1);
       if (y > 0) stack.push(idx - w);
       if (y < h - 1) stack.push(idx + w);
+    }
+    // 手臂或衣料围住的绿幕不与画布边缘连通。只补抠除接近高饱和幕布色的像素，保留较暗的绿衣料。
+    if (green && bgG - Math.max(bgR, bgB) >= 100) {
+      for (let i = 0; i < px.length; i += 4) {
+        if (px[i + 3] === 0 || px[i + 1] - Math.max(px[i], px[i + 2]) < 80) continue;
+        if (dist(i) <= 35) px[i + 3] = 0;
+      }
     }
     // 去绿边/绿晕：对齐 Rust cutout.rs 的 despill/apply_despill/dilate——
     // 初始 fringe＝半透明像素＋4 邻域含高透明像素的不透明边界像素，随后按绿幕强度做 2~3 轮

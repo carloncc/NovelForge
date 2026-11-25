@@ -11,6 +11,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { errMsg } from "../utils/errors";
 import { fileToBase64 } from "../utils/file";
 import { recognizeCharacter } from "../core/recognize";
+import { visualBiblePath } from "../core/visualBible";
 import { configIsUsable } from "../api/providers";
 import { t } from "../i18n";
 import { createMiniMaxVoiceProfile, importVoiceProfile } from "../core/voiceProfiles";
@@ -110,7 +111,7 @@ const recordingSec = ref(0);
 let recordTimer: number | undefined;
 
 async function recognizeChar(c: CharacterCard): Promise<void> {
-  if (!c.referenceImage) {
+  if (!c.referenceImage && !c.referenceImagePath) {
     setSavedMsg(t("请先为该角色设置参考图（从素材库选择或上传）"), "err");
     return;
   }
@@ -123,7 +124,8 @@ async function recognizeChar(c: CharacterCard): Promise<void> {
   charRecognizing.value = c.id;
   setSavedMsg("");
   try {
-    const r = await recognizeCharacter(cfg, c.referenceImage);
+    const image = c.referenceImage ?? await tauri.readFileBase64(visualBiblePath(projectState.outputDir, c.referenceImagePath!));
+    const r = await recognizeCharacter(cfg, image);
     if (r.name) c.name = r.name;
     if (r.appearance) c.appearance = r.appearance;
     if (r.clothing) c.clothing = r.clothing;
@@ -571,6 +573,7 @@ function addCostume(c: CharacterCard): void {
 async function confirmClearRefImage(card: CharacterCard): Promise<void> {
   if (!(await confirmDialog({ title: t("清除「{name}」的参考图？（保存后生效）", { name: card.name }), tone: "danger" }))) return;
   card.referenceImage = undefined;
+  card.referenceImagePath = undefined;
 }
 
 async function removeCostume(c: CharacterCard, idx: number): Promise<void> {
@@ -721,18 +724,18 @@ onBeforeUnmount(() => {
       </label>
       <div class="row">
         <span class="hint">{{ t("参考图（图生图保持一致）：") }}</span>
-        <span v-if="c.referenceImage" class="tag ok">{{ t("已设置") }}</span>
+        <span v-if="c.referenceImage || c.referenceImagePath" class="tag ok">{{ t("已设置") }}</span>
         <span v-else class="tag">{{ t("未设置") }}</span>
         <button class="btn secondary small" @click="pickReferenceImage(c)" :title="t('选择后仅暂存，记得点右上「保存卡片」才落盘')">{{ t("上传参考图…") }}</button>
-        <button v-if="c.referenceImage" class="btn danger small" @click="confirmClearRefImage(c)">{{ t("清除") }}</button>
+        <button v-if="c.referenceImage || c.referenceImagePath" class="btn danger small" @click="confirmClearRefImage(c)">{{ t("清除") }}</button>
         <input v-if="!isTauri()" :ref="bindRefImgInput" type="file" accept="image/*" style="display: none" @change="onRefImgFile" />
       </div>
       <div class="row mt-2">
-        <button class="btn small" :disabled="charRecognizing === c.id || !c.referenceImage" @click="recognizeChar(c)">
+        <button class="btn small" :disabled="charRecognizing === c.id || (!c.referenceImage && !c.referenceImagePath)" @click="recognizeChar(c)">
           <span v-if="charRecognizing === c.id" class="spinner" />
           {{ charRecognizing === c.id ? t("AI 识别中…") : t("用参考图 AI 识别角色（生成描述/提示词）") }}
         </button>
-        <span v-if="c.referenceImage" class="faint small">{{ t("AI 会按参考图生成外貌/服装/性格/立绘与三视图提示词，填入上方字段") }}</span>
+        <span v-if="c.referenceImage || c.referenceImagePath" class="faint small">{{ t("AI 会按参考图生成外貌/服装/性格/立绘与三视图提示词，填入上方字段") }}</span>
       </div>
     </Disclosure>
   </div>

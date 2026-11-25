@@ -58,7 +58,7 @@ const DEFAULT_OPTIONS: GenerationOptions = {
   cgPerChapter: 0,
   skipCache: false,
   videoPointsPerChapter: 0,
-  characterIntroCard: true,
+  characterIntroCard: false,
   imageStyle: "",
   imageSeed: 0,
   styleAnchor: true,

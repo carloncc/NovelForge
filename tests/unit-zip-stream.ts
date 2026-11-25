@@ -27,8 +27,9 @@ function driveZip(files: { path: string; data: Uint8Array; store: boolean }[]): 
     const chunks: Uint8Array[] = [];
     const scope = {
       onmessage: null as ((ev: { data: unknown }) => void) | null,
-      postMessage: (message: unknown) => {
-        const msg = message as FakeMessage & { data?: ArrayBuffer };
+      postMessage: (message: unknown, transfer?: unknown[]) => {
+        const buffers = transfer?.filter((item): item is ArrayBuffer => item instanceof ArrayBuffer);
+        const msg = structuredClone(message, { transfer: buffers }) as FakeMessage & { data?: ArrayBuffer };
         if (msg.type === "chunk" && msg.data) chunks.push(new Uint8Array(msg.data));
         else if (msg.type === "added") {
           void pending.shift()?.();
@@ -43,9 +44,7 @@ function driveZip(files: { path: string; data: Uint8Array; store: boolean }[]): 
     zipStreamScope(scope);
     (async () => {
       for (const f of files) {
-        const buf = f.data.byteOffset === 0 && f.data.byteLength === f.data.buffer.byteLength
-          ? f.data.buffer as ArrayBuffer
-          : f.data.slice().buffer as ArrayBuffer;
+        const buf = f.data.slice().buffer as ArrayBuffer;
         await new Promise<void>((done) => {
           pending.push(done);
           scope.onmessage!({ data: { type: "add", path: f.path, store: f.store, data: buf } });
@@ -65,7 +64,7 @@ async function main(): Promise<void> {
     { path: "game/background/bg.png", data: media, store: true },
   ]);
   assert(fileCount === 2, `fileCount 应为 2，实际 ${fileCount}`);
-  assert(chunks.length > 2, "应分块回传（头/数据/描述符/中央目录分离）");
+  assert(chunks.length > 2, "应分块回传文件头、数据与中央目录");
   let size = 0;
   for (const c of chunks) size += c.byteLength;
   const zip = new Uint8Array(size);
@@ -78,6 +77,13 @@ async function main(): Promise<void> {
   assert(new TextDecoder().decode(unzipped["game/scene/ch1.txt"]) === new TextDecoder().decode(text), "文本内容不一致");
   assert(unzipped["game/background/bg.png"].length === media.length, "媒体长度不一致");
   assert(unzipped["game/background/bg.png"].every((v, i) => v === media[i]), "媒体字节不一致");
+  const header = new DataView(zip.buffer);
+  const central = header.getUint32(zip.length - 6, true);
+  assert(central + header.getUint32(zip.length - 10, true) === zip.length - 22, "中央目录总长度不能在转移后变成 0");
+  const mediaRecord = central + 46 + header.getUint16(central + 28, true);
+  const mediaHeader = header.getUint32(mediaRecord + 42, true);
+  assert(header.getUint32(mediaRecord + 24, true) === media.byteLength, "转移 buffer 后中央目录仍需记录原始媒体长度");
+  assert(header.getUint32(mediaHeader + 18, true) === media.byteLength, "直存条目应在本地头声明尺寸，供流式解压读取");
 
   // #1144：分批收集（batchSize=2，每批一次事务），总数与进度一致
   const root = "/app/zip-batch-test";

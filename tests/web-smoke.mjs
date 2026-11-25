@@ -59,6 +59,12 @@ const smoke = await page.evaluate(async (upstreamUrl) => {
     // 模板 → 项目复制（assembleProject 核心路径）
     await tauri.tauri.copyFile("/app/template/index.html", "/app/exports/test/index.html");
     out.copyOk = (await vfs.vfsReadTextFile("/app/exports/test/index.html")).includes("<html");
+    const wind = (await tauri.tauri.listDir("/app/template/game/vocal")).find((entry) => entry.name === "se_wind.wav");
+    if (wind) {
+      const copiedWind = "/app/exports/test/game/vocal/se_wind.wav";
+      await tauri.tauri.copyFile(wind.path, copiedWind);
+      out.templateAudioCopied = (await tauri.tauri.readFileBase64(copiedWind)).startsWith("UklGR");
+    }
 
     // 配置持久化
     await tauri.tauri.writeConfig(JSON.stringify({ probe: 1 }));
@@ -94,6 +100,7 @@ check("模板 index.html 同步", smoke.tplHasHtml === true, "");
 check("模板目录存在", smoke.tplExists === true, "");
 check("模板列表", (smoke.tplList || []).length >= 4, smoke.tplList?.join(","));
 check("模板文件复制", smoke.copyOk === true, "");
+check("按模板目录项路径复制音效", smoke.templateAudioCopied === true, "");
 check("配置持久化", smoke.config === '{"probe":1}', smoke.config);
 check("HTTP 代理透传", smoke.proxy?.includes('"ok":true'), smoke.proxy?.slice(0, 60));
 check("预览上传 URL", smoke.previewUrl?.includes("/test/index.html"), smoke.previewUrl);
@@ -122,25 +129,44 @@ const cutout = await page.evaluate(async () => {
   ctx.fillStyle = "rgb(211,211,211)";
   ctx.fillRect(0, 0, 100, 100);
   ctx.fillStyle = "rgb(255,0,0)";
+  // 主体面积足够大，避免非绿底触发 60% 的过抠保护。
+  ctx.fillRect(15, 15, 70, 70);
+  async function cutoutPixels() {
+    const b64 = c.toDataURL("image/png").split(",")[1];
+    const { dataB64 } = await wr.webCutoutImage(b64, 40);
+    const img = new Image();
+    img.src = "data:image/png;base64," + dataB64;
+    await img.decode();
+    ctx.clearRect(0, 0, 100, 100);
+    ctx.drawImage(img, 0, 0);
+    return ctx.getImageData(0, 0, 100, 100).data;
+  }
+  const gray = await cutoutPixels();
+
+  ctx.fillStyle = "#00ff00";
+  ctx.fillRect(0, 0, 100, 100);
+  ctx.fillStyle = "#191919";
+  ctx.fillRect(15, 15, 70, 70);
+  // 手臂与衣服形成的闭合缝隙无法从外边界触达。
+  ctx.fillStyle = "#00f400";
   ctx.fillRect(35, 35, 30, 30);
-  const b64 = c.toDataURL("image/png").split(",")[1];
-  const out = await wr.webCutoutImage(b64, 40);
-  const img = new Image();
-  await new Promise((res) => {
-    img.onload = res;
-    img.src = "data:image/png;base64," + out;
-  });
-  const c2 = document.createElement("canvas");
-  c2.width = img.width;
-  c2.height = img.height;
-  const ctx2 = c2.getContext("2d");
-  ctx2.drawImage(img, 0, 0);
-  const d = ctx2.getImageData(0, 0, 100, 100).data;
-  return { corner: d[3], center: d[(50 * 100 + 50) * 4 + 3], red: d[(50 * 100 + 50) * 4] };
+  ctx.fillStyle = "#416837";
+  ctx.fillRect(24, 40, 8, 20);
+  const green = await cutoutPixels();
+  const at = (x, y) => (y * 100 + x) * 4;
+  return {
+    corner: gray[3],
+    center: gray[at(50, 50) + 3],
+    red: gray[at(50, 50)],
+    gap: green[at(50, 50) + 3],
+    clothing: green[at(28, 50) + 3],
+  };
 });
 check("抠图四角透明", cutout.corner === 0, `alpha=${cutout.corner}`);
 check("抠图中心保留", cutout.center === 255, `alpha=${cutout.center}`);
 check("抠图主体颜色保留", cutout.red > 200, `red=${cutout.red}`);
+check("封闭缝隙绿幕透明", cutout.gap === 0, `alpha=${cutout.gap}`);
+check("绿色衣料保留不透明", cutout.clothing === 255, `alpha=${cutout.clothing}`);
 
 const failed = results.filter((r) => !r.ok).length;
 console.log(`\n${results.length - failed}/${results.length} 通过`);

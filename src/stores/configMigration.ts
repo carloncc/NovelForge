@@ -18,16 +18,24 @@ export function concurrencyFor(cfg: ApiConfig | undefined, kind: ChannelKey): nu
   return DEFAULT_CONCURRENCY_BY_CHANNEL[kind];
 }
 
-/** AI 抠图设置：抠图方式 + 所选模型（模型列表见 core/cutout/models.ts） */
+/** AI 抠图设置：抠图方式 + 所选模型（模型列表见 core/cutout/models.ts）+ 模型侧透明底开关 */
 export type CutoutMode = "ai" | "chroma" | "off";
 interface CutoutSettings {
   mode: CutoutMode;
   modelId: string;
+  /**
+   * 立绘透明底：优先让**模型自己产出**透明背景（gpt-image 系 `background: "transparent"`），
+   * 不再强制绿幕 + 本地抠图。默认 **false**（不自动打开）：
+   * 只有线路模板声明 supportsTransparentBackground（见 api/templates.ts）且该线路实测没忽略该参数时才真的生效，
+   * 忽略时 core/images.ts 会自动回退绿幕 + 色度键并告警一次。
+   */
+  transparentBackground: boolean;
 }
 
 export const DEFAULT_CUTOUT_SETTINGS: CutoutSettings = {
   mode: "ai",
   modelId: "isnet-anime",
+  transparentBackground: false,
 };
 
 export interface ConfigFile {
@@ -265,7 +273,9 @@ function normalizeCutoutSettings(input: unknown): CutoutSettings {
   } else if (typeof record.enabled === "boolean") {
     mode = record.enabled ? "ai" : "chroma";
   }
-  return { mode, modelId };
+  // 模型侧透明底：只认显式 true（缺省/坏值一律 false——默认不打开，见 CutoutSettings 的说明）
+  const transparentBackground = record.transparentBackground === true;
+  return { mode, modelId, transparentBackground };
 }
 
 function normalizeVoiceProfiles(input: unknown, warnings?: string[]): VoiceProfile[] {

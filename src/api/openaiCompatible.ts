@@ -2,9 +2,9 @@ import { httpStream, isTauri, tauri, type HttpResult } from "../utils/tauri";
 import { activeAbortSignal } from "./abort";
 import { version as APP_VERSION } from "../../package.json";
 import type { ApiConfig, ChannelKey, ImageModelCapabilities, ImageReference } from "../core/types";
-import { unifiedImage, unifiedTts, utf8FromB64, httpStatusError } from "./universal";
+import { unifiedImage, unifiedTts, utf8FromB64, httpStatusError, isOfficialOpenAIImage } from "./universal";
 import { normalizeBaseUrl, joinApiPath, customHeadersFor } from "./baseUrl";
-import { resolveTemplate, getTemplate } from "./templates";
+import { resolveTemplate, resolveImageTemplate, getTemplate } from "./templates";
 import { ConcurrencyLimiter } from "../utils/performance";
 import { classifyError } from "../utils/errorClassifier";
 import {
@@ -1181,8 +1181,20 @@ export function sliceFirstJsonObject(text: string): string | null {
   return null;
 }
 
+/**
+ * 剥离混在正文里的思考块（推理模型未走独立 reasoning 通道时常见，如 MiniMax-M3）。
+ * 成对 `<think ...> ... </think ...>` 整块移除；未闭合的 `<think>` 起头视为"其后全是思考"，一并剪掉。
+ * 只在 json 模式的提取前调用，不改普通正文的既有语义。
+ */
+function stripThinkBlocks(text: string): string {
+  const out = text.replace(/<think\b[^>]*>[\s\S]*?<\/think[^>]*>/gi, "");
+  const open = out.search(/<think\b[^>]*>/i);
+  if (open >= 0) return out.slice(0, open);
+  return out;
+}
+
 export function extractJson(text: string): unknown {
-  const cleaned = text.replace(/```json|```/g, "").trim();
+  const cleaned = stripThinkBlocks(text).replace(/```json|```/g, "").trim();
 
   // 尝试直接解析
   try {
@@ -1211,6 +1223,10 @@ export function extractJson(text: string): unknown {
       /* fallthrough */
     }
   }
+  // 末位对象回退：思考块里带半截 JSON 片段（首个 `{` 因此切错位置）而真 JSON 在末尾时，
+  // "首个完整对象"路径会解析失败——退回与 reasoning 字段同一套末位扫描，抠最后一个可解析对象。
+  const fromEnd = extractJsonFromMixed(cleaned);
+  if (fromEnd) return JSON.parse(fromEnd);
   throw new Error("无法从响应中提取合法 JSON");
 }
 
@@ -1556,13 +1572,16 @@ export async function chatVision(
 export async function generateImage(
   cfg: ApiConfig,
   prompt: string,
-  opts: { references?: ImageReference[]; size?: string; seed?: number; negativePrompt?: string } = {},
+  opts: { references?: ImageReference[]; size?: string; seed?: number; negativePrompt?: string; transparentBackground?: boolean } = {},
 ): Promise<{ dataB64: string; mime: string }> {
-  const tpl = resolveTemplate(cfg)
-    ?? getTemplate(protocolForConfig(cfg, "image") === "siliconflow-image" ? "siliconflow-image" : "openai-image")!;
+  const tpl = resolveImageTemplate(cfg);
   const capabilities = resolveImageModelCapabilities(cfg);
   const references = routeImageReferences(cfg, opts.references ?? []);
   const [w, h] = (opts.size ?? "1024x1024").split("x").map((n) => parseInt(n, 10));
+  // 透明底：调用方（core/images.ts）已经判定过「用户开关 + 该线路未被实测否决」，
+  // 这里再守一道模板能力——模板没声明 supportsTransparentBackground 就不带参数，
+  // 否则给不支持的线路塞 background/output_format 会让整条线路 400。
+  const transparentBackground = opts.transparentBackground === true && tpl.supportsTransparentBackground === true;
   const done = log.time("api", `generateImage ${cfg.model}`);
   log.debug("api", "generateImage 请求", {
     base: normalizeBaseUrl(cfg.baseUrl),
@@ -1572,9 +1591,21 @@ export async function generateImage(
     size: opts.size,
     seed: capabilities.supportsSeed ? opts.seed : undefined,
     referenceRoles: references.map((reference) => reference.role),
+    transparentBackground,
     promptHead: prompt.slice(0, 120),
   });
   try {
+    if (references.length && isOfficialOpenAIImage(cfg)) {
+      // The edits transport uses this module's limiter; load it only after module initialization.
+      const { editImageWithReferences, supportsImageEdits } = await import("./imageEdits");
+      if (supportsImageEdits(cfg.model)) {
+        const edited = await editImageWithReferences(cfg, {
+          prompt, width: w, height: h, transparentBackground,
+        }, references);
+        done(`b64len=${edited.dataB64.length}`);
+        return edited;
+      }
+    }
     // 图片请求限流（按 API 隔离）：任务并发再高，实际同时发往该图片 API 的请求数也受其自身并发配置限制，
     // 避免多个 worker 同时打爆服务端并发上限（429 Too Many Requests）。
     const r = await imageLimiterFor(cfg).run(() => unifiedImage(cfg, tpl, {
@@ -1585,6 +1616,7 @@ export async function generateImage(
       referenceEncoding: capabilities.referenceEncoding,
       seed: capabilities.supportsSeed ? opts.seed : undefined,
       negativePrompt: opts.negativePrompt,
+      transparentBackground,
     }));
     done(`b64len=${r.dataB64.length}`);
     log.debug("api", "generateImage 成功", { dataB64Len: r.dataB64.length, mime: r.mime });

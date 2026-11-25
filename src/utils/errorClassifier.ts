@@ -12,6 +12,11 @@ type ErrorClass =
   | "aborted" // 用户中止
   | "unknown";
 
+/** 配音账号额度/鉴权错误不能靠退避恢复；与普通 429 限流分开判定。 */
+export function isPermanentAccountFailure(message: string): boolean {
+  return /\b2056\b|billing[_ -]hard[_ -]limit|用量上限|额度|余额不足|积分不足|quota|insufficient|balance|arrears|invalid\s*api\s*key|unauthorized|\b401\b|\b403\b/i.test(message);
+}
+
 const PATTERNS: Record<Exclude<ErrorClass, "unknown">, RegExp[]> = {
   content_moderation: [
     /content.{0,20}(policy|filter|moderation|review|safety|sensitive|rejected)/i,

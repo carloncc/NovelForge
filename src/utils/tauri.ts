@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { log, truncate } from "./logger";
 import { b64decode, b64encode } from "./base64";
+import { pngAlphaStats, transparentBackgroundIgnored } from "./pngAlpha";
 
 let webRuntimePromise: Promise<typeof import("./webRuntime")> | undefined;
 
@@ -651,13 +652,24 @@ export const tauri = {
       // 导致深色/过激保护在前端成死代码、绿幕图被当成功写盘
       return webRuntime().then((web) => web.webCutoutImage(dataB64, threshold));
     }
-    return Promise.resolve({ dataB64, method: "chroma" });
+    // Node（无头管线/单测）：真实实底抠除。旧实现原样返回并谎报 method:"chroma"——
+    // 绿幕/黑底/白底成品被当「已抠图」写盘直接进游戏（实测 27 张带底立绘上台）。
+    // 抠不动（非均匀底）/疑似过抠时如实返回 skip-*，由调用方保留原图。
+    return import("./nodeCutout").then(({ nodeCutoutImage }) => nodeCutoutImage(dataB64, threshold ?? 40));
   }),
   hasTransparency: wrap("hasTransparency", (dataB64: string): Promise<boolean> => {
     if (isTauri()) return invoke("has_transparency", { dataB64 });
     if (isWebRuntime()) return webRuntime().then((web) => web.webHasTransparency(dataB64));
-    // Node 环境无解码能力：视为已透明，跳过抠图（避免损坏文件）
-    return Promise.resolve(true);
+    // Node（无头管线 / 单测）：pngAlpha.ts 本就能在 Node 逐像素解码，旧注释「Node 无解码能力」已过时。
+    // 旧实现恒返回 true：无头跑管线时每张**绿幕成品**都被当成「已透明」跳过抠图，绿幕直接进游戏。
+    // 非 PNG / 损坏 / 解码超限：保持旧的保守 true（宁可不抠，不损坏文件）。
+    try {
+      const stats = pngAlphaStats(dataB64);
+      if (stats.colorType === null || !stats.decoded) return Promise.resolve(true);
+      return Promise.resolve(stats.hasAlphaChannel && !transparentBackgroundIgnored(stats));
+    } catch {
+      return Promise.resolve(true);
+    }
   }),
   openUrl: wrap("openUrl", (url: string): Promise<void> => {
     if (isTauri()) return invoke("open_url", { url });
@@ -700,7 +712,17 @@ export const tauri = {
         }
         const size = detectImageSize(buf);
         if (!size) return "unknown";
-        return size.width === targetWidth && size.height === targetHeight ? "ok" : "mismatch";
+        if (size.width === targetWidth && size.height === targetHeight) return "ok";
+        // #1611：同比例放缩视为命中——中转/模型忽略 size 参数但保持画幅比例时
+        // （实测：某 gpt-image-2 中转把 1024×1024 回执成 1254×1254，横版尺寸却准确），
+        // 成品图完全可用；旧口径判 mismatch 会把这批已付费的图**每次运行都重画一遍**
+        // （方形请求全中招 → 三视图/立绘/表情/动作/物品整批反复计费）。
+        // 只有画幅比例真的变了（如旧竖屏背景占着横版任务）才作废重画。
+        if (targetWidth > 0 && targetHeight > 0 && size.width > 0 && size.height > 0) {
+          const ratioDiff = Math.abs(size.width / size.height - targetWidth / targetHeight) / (targetWidth / targetHeight);
+          if (ratioDiff < 0.02) return "ok";
+        }
+        return "mismatch";
       } catch {
         // 读取失败：无法证明图片有问题，按 unknown 处理（绝不据此删图）
         return "unknown";

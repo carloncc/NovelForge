@@ -5,11 +5,14 @@ import { tauri } from "../utils/tauri";
 import { errMsg } from "../utils/errors";
 import { cacheDirFor } from "./cache";
 import { sceneVocalKey, sceneVocalKeyPart, splitLineForSpeech } from "./render";
-import { ttsConfigById, requireVoiceLibrary, voiceLibraryFor, voiceProfileById } from "../stores/config";
+import { ttsConfigById, narratorVoiceFor, requireVoiceLibrary, voiceLibraryFor, voiceProfileById } from "../stores/config";
 import { pickVoiceForGender, voiceGenderOf } from "./minimaxVoices";
 import { log as logger } from "../utils/logger";
 import { readAssetMap, updateAssetMap } from "./assetMap";
-import { classifyError } from "../utils/errorClassifier";
+import { classifyError, isPermanentAccountFailure } from "../utils/errorClassifier";
+import { splitVocalFileName } from "./vocalFileName";
+import { moveToRecovery } from "../utils/fileRecovery";
+export { splitVocalFileName } from "./vocalFileName";
 
 interface VoiceJob {
   key: string;
@@ -72,6 +75,33 @@ export function isRateLimitError(message: string): boolean {
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * 从错误信息里读厂商给的 `Retry-After`（秒）。
+ *
+ * 实测（2026-10-21，铁皮城堡 8 章）：186 句里有 7 句撞限流，而旧实现是**恒定 13s**
+ * （`8000 + attempt*5000`）—— 没有指数退避、没有 jitter、也不看厂商让你等多久。
+ * 结果：多客户端同时重试会二次撞墙；厂商说「等 3s」时白等 13s，说「等 60s」时 13s 后必然再撞。
+ * 读到就按它等（上限 120s），读不到再用指数退避兜底。
+ */
+function retryAfterMsFromMessage(message: string): number | undefined {
+  const m = /retry[-_ ]?after[^0-9]{0,12}(\d+(?:\.\d+)?)/i.exec(message);
+  if (!m) return undefined;
+  const secs = Number(m[1]);
+  if (!Number.isFinite(secs) || secs <= 0) return undefined;
+  return Math.min(120_000, Math.round(secs * 1000));
+}
+
+/** 失败状态仅属于一批任务中的实际 TTS 通道，重跑或切换通道时重新探测。 */
+interface VoiceChannelState {
+  invalidVoiceIds: Set<string>;
+  permanentFailure?: string;
+}
+
+/** 音色不存在类错误：MiniMax `voice id not exist (code 2054)`，以及其它厂商的等价措辞 */
+function isUnknownVoiceError(message: string): boolean {
+  return /\b2054\b|voice\s*id\s*not\s*exist|voice\s*not\s*found|音色.*不存在|无效音色/i.test(message);
+}
+
 /** FNV-1a 32bit 摘要（文件命名用，非加密） */
 function fnv1a(parts: (string | number | undefined)[]): string {
   let hash = 2166136261;
@@ -87,16 +117,6 @@ function fnv1a(parts: (string | number | undefined)[]): string {
 
 function voiceFingerprint(voice: string, configId?: string): string {
   return fnv1a([`${configId ?? "default"}:${voice}`]);
-}
-
-/** 配音文件名解析：v_<key>_<voiceFp>_<textHash>.<ext>。
- * key 可含下划线，但 fp/hash 为 base36（无下划线），故从右切最后两段即得；
- * 扩展名不限 mp3（部分 TTS 落 ogg/opus/wav）。 */
-export function splitVocalFileName(fileName: string): { key: string; fp: string; hash: string } | null {
-  const base = (fileName.split(/[\\/]/).pop() || "").replace(/\.(mp3|ogg|opus|wav|flac|m4a)$/i, "");
-  const m = /^v_(.+)_([0-9a-z]+)_([0-9a-z]+)$/.exec(base);
-  if (!m) return null;
-  return { key: m[1], fp: m[2].toLowerCase(), hash: m[3].toLowerCase() };
 }
 
 const VOCAL_EXTS = ["mp3", "ogg", "opus", "wav", "flac", "m4a"];
@@ -277,6 +297,9 @@ export function buildVoiceJobs(  cfg: ApiConfig,
   // 禁止再回退假音色逐句 400 失败重试（长篇=数百次无效请求 + 日志刷屏）。
   const library = requireVoiceLibrary(cfg);
   const fallbackVoice = library[0];
+  // 旁白/独白音色：显式配置（extra.narratorVoice）优先，否则沿用旧行为（音色库第一项）。
+  // 实测本项目旁白占配音行的 55%（604 条引用里 334 条），固定男声第一项会让「整部书像一个人在念」。
+  const narratorVoice = narratorVoiceFor(cfg, library) || fallbackVoice;
   const charById = new Map(characters.map((c) => [c.id, c]));
   const voiceName = (charId: string): { voice: string; ttsConfigId?: string; cloned: boolean } => {
     const char = charById.get(charId);
@@ -294,7 +317,8 @@ export function buildVoiceJobs(  cfg: ApiConfig,
     const picked = pickVoiceForGender(library, gender, char?.id || charId);
     if (picked) return { voice: picked, cloned: false };
     const v = explicit || charId;
-    return { voice: library.includes(v) ? v : fallbackVoice, cloned: false };
+    if (library.includes(v)) return { voice: v, cloned: false };
+    return { voice: fallbackVoice, cloned: false };
   };
   const jobs: VoiceJob[] = [];
   for (const chapter of chapters) {
@@ -341,9 +365,9 @@ export function buildVoiceJobs(  cfg: ApiConfig,
             const globals = globalTtsParams(cfg);
             jobs.push({
               key,
-              file: voiceFileName(key, fallbackVoice, undefined, text, globals.speed, globals.emotion, globals.format),
+              file: voiceFileName(key, narratorVoice, undefined, text, globals.speed, globals.emotion, globals.format),
               text,
-              voice: fallbackVoice,
+              voice: narratorVoice,
               charId: "narrator",
               ttsConfigId: undefined,
               cloned: false,
@@ -382,9 +406,9 @@ export function buildVoiceJobs(  cfg: ApiConfig,
               const globals = globalTtsParams(cfg);
               jobs.push({
                 key,
-                file: voiceFileName(key, fallbackVoice, undefined, text, globals.speed, globals.emotion, globals.format),
+                file: voiceFileName(key, narratorVoice, undefined, text, globals.speed, globals.emotion, globals.format),
                 text,
-                voice: fallbackVoice,
+                voice: narratorVoice,
                 charId: "narrator",
                 ttsConfigId: undefined,
                 cloned: false,
@@ -430,6 +454,21 @@ export async function runVoiceJob(
   /** B16：每次真正发起 TTS 合成请求时回调文本长度（按实际下发计费；中止/null 返回的任务不计入） */
   onSynthesis?: (chars: number) => void,
 ): Promise<string | null> {
+  return executeVoiceJob({ cfg, job, cacheRoot, log, force, isAborted, onSynthesis, channels: new Map() });
+}
+
+interface VoiceExecution {
+  cfg: ApiConfig;
+  job: VoiceJob;
+  cacheRoot: string;
+  log: (ev: PipelineEvent) => void;
+  force: boolean;
+  isAborted?: () => boolean;
+  onSynthesis?: (chars: number) => void;
+  channels: Map<string, VoiceChannelState>;
+}
+
+async function executeVoiceJob({ cfg, job, cacheRoot, log, force, isAborted, onSynthesis, channels }: VoiceExecution): Promise<string | null> {
   const cacheDir = cacheDirFor(cacheRoot, "vocal");
   await tauri.mkdirAll(cacheDir);
   const jobConfig = job.ttsConfigId ? ttsConfigById(job.ttsConfigId) : cfg;
@@ -439,27 +478,38 @@ export async function runVoiceJob(
     return null;
   }
   if (isAborted?.()) return null;
+  let channel = channels.get(jobConfig.id);
+  if (!channel) {
+    channel = { invalidVoiceIds: new Set() };
+    channels.set(jobConfig.id, channel);
+  }
+  const state = channel;
   const library = voiceLibraryFor(jobConfig);
   // #1139：空库直接跳过并给出可读提示，不发起任何合成请求（更不回退假音色 "default" 重试）。
   if (!library.length) {
     log({ step: "配音", message: "音色库为空，已跳过配音：请先在「API 配置 > TTS 配音 > 音色列表」中填写至少一个可用音色", level: "warn", at: Date.now() });
     return null;
   }
-  const fallbackVoice = library[0];
   if (!force) {
     const cached = await vocalHit(cacheDir, job.file);
     if (cached) return cached;
   }
+  if (state.permanentFailure) return null;
   log({ step: "配音", message: `配音中：${job.voice} 「${job.text.slice(0, 20)}…」`, level: "info", at: Date.now() });
   const isMiniMax = jobConfig.adapter === "minimax-tts" || /minimaxi?\.com/i.test(jobConfig.baseUrl);
-  const speak = async (voice: string): Promise<string> => {
-    // B16：真正发起合成前才登记计费字符——缓存命中/中止跳过/配置缺失都不会走到这里
-    onSynthesis?.(job.text.length);
+  const speak = async (voice: string): Promise<string | null> => {
+    const dispatch = async () => {
+      // 限速队列等待期间，其他任务可能已发现账号/音色不可用，出队时必须重新检查。
+      if (isAborted?.() || state.permanentFailure || state.invalidVoiceIds.has(voice)) return null;
+      onSynthesis?.(job.text.length);
+      return ttsSpeech(jobConfig, job.text, voice, 120, { speed: job.speed, ttsEmotion: job.ttsEmotion });
+    };
     // MiniMax 单次合成受 RPM 限制（免费 10 / 充值 20）：全局串行 + 最小间隔，避免并发打爆限流。
     // 其他 TTS 服务（OpenAI / 硅基流动等）不限速，保持并发。
     const res = isMiniMax
-      ? await minimaxTtsThrottle(() => ttsSpeech(jobConfig, job.text, voice, 120, { speed: job.speed, ttsEmotion: job.ttsEmotion }))
-      : await ttsSpeech(jobConfig, job.text, voice, 120, { speed: job.speed, ttsEmotion: job.ttsEmotion });
+      ? await minimaxTtsThrottle(dispatch)
+      : await dispatch();
+    if (!res) return null;
     const ext = res.mime.includes("ogg") ? "ogg" : res.mime.includes("opus") ? "opus" : res.mime.includes("wav") ? "wav" : res.mime.includes("flac") ? "flac" : DEFAULT_TTS_FORMAT;
     // #1488：按本次实际使用的音色取文件名（回退音色不能占用原音色的缓存槽）
     const file = withVocalExt(actualVoiceFileName(job, voice), ext);
@@ -478,50 +528,79 @@ export async function runVoiceJob(
   const speakWithRetry = async (voice: string): Promise<string | null> => {
     let lastError: unknown;
     for (let attempt = 0; attempt < 4; attempt++) {
-      if (isAborted?.()) return null;
+      if (isAborted?.() || state.permanentFailure) return null;
       if (attempt > 0) {
-        const backoff = 8000 + attempt * 5000;
-        log({ step: "配音", message: `检测到限流，${backoff / 1000}s 后重试（第 ${attempt} 次）`, level: "warn", at: Date.now() });
+        // 退避：优先按厂商的 Retry-After，其次指数退避（5s → 10s → 20s，封顶 30s），
+        // 再叠 ±30% jitter，避免并发任务在同一毫秒一起醒来再次撞墙。
+        const hinted = retryAfterMsFromMessage(errMsg(lastError));
+        const base = hinted ?? Math.min(30_000, 5_000 * 2 ** (attempt - 1));
+        const backoff = Math.max(500, Math.round(base * (0.7 + Math.random() * 0.6)));
+        log({
+          step: "配音",
+          message: `检测到限流，${(backoff / 1000).toFixed(1)}s 后重试（第 ${attempt} 次${hinted ? "，按厂商 Retry-After" : ""}）`,
+          level: "warn",
+          at: Date.now(),
+        });
         await sleep(backoff);
-        if (isAborted?.()) return null;
+        if (isAborted?.() || state.permanentFailure) return null;
       }
       try {
         return await speak(voice);
       } catch (e) {
         lastError = e;
         // 载荷超限与限流无关：重试只会再拿一份同样超限的响应，而且每次都要计费
-        if (e instanceof VoicePayloadTooLargeError) throw e;
+        if (e instanceof VoicePayloadTooLargeError || isPermanentAccountFailure(errMsg(e))) throw e;
         if (!isRateLimitError(errMsg(e))) throw e;
         // 继续下一轮重试
       }
     }
     throw lastError;
   };
-  try {
-    return await speakWithRetry(job.voice);
-  } catch (e) {
-    // 载荷超限与音色无关（#发现6）：回退默认音色只会再计费一次、再拿一份同样超限的响应。
-    if (!(e instanceof VoicePayloadTooLargeError) && !job.cloned && job.voice !== fallbackVoice) {
-      log({
-        step: "配音",
-        message: `音色 ${job.voice} 失败，回退默认音色重试：${errMsg(e).slice(0, 100)}`,
-        level: "warn",
-        at: Date.now(),
-      });
-      try {
-        return await speakWithRetry(fallbackVoice);
-      } catch {
-        /* 仍失败则跳过 */
-      }
+  const tried = new Set<string>();
+  const replacement = (matchGender: boolean): string | undefined => {
+    if (job.cloned) return undefined;
+    const available = library.filter((voice) => !state.invalidVoiceIds.has(voice) && !tried.has(voice));
+    const gender = voiceGenderOf(job.voice);
+    return (matchGender ? pickVoiceForGender(available, gender === "male" || gender === "female" ? gender : undefined, job.charId) : undefined)
+      ?? available[0];
+  };
+  let voice: string | undefined = state.invalidVoiceIds.has(job.voice) ? replacement(true) : job.voice;
+  // 每句至多尝试原音色和一次替代；替代音色的失败也记录到同一通道，后续句子不再重复探测。
+  for (let attempt = 0; voice && attempt < 2; attempt++) {
+    const currentVoice = voice;
+    tried.add(currentVoice);
+    if (!force) {
+      const cached = await vocalHit(cacheDir, actualVoiceFileName(job, currentVoice));
+      if (cached) return cached;
     }
-    log({
-      step: "配音",
-      message: `配音失败（跳过）：${errMsg(e).slice(0, 120)}`,
-      level: "warn",
-      at: Date.now(),
-    });
-    return null;
+    try {
+      const result = await speakWithRetry(currentVoice);
+      if (result || !state.invalidVoiceIds.has(currentVoice)) return result;
+      voice = replacement(true);
+    } catch (e) {
+      const failureText = errMsg(e);
+      if (isPermanentAccountFailure(failureText)) {
+        if (!state.permanentFailure) {
+          state.permanentFailure = failureText.slice(0, 200);
+          log({ step: "配音", message: `TTS 线路「${jobConfig.name}」已停止：账号级错误，后续句子记入失败列表 —— ${state.permanentFailure}`, level: "error", at: Date.now() });
+        }
+        return null;
+      }
+      const unknownVoice = isUnknownVoiceError(failureText);
+      if (unknownVoice && !state.invalidVoiceIds.has(currentVoice)) {
+        state.invalidVoiceIds.add(currentVoice);
+        log({ step: "配音", message: `音色「${currentVoice}」在当前线路不存在，本批次已停用：${failureText.slice(0, 80)}`, level: "warn", at: Date.now() });
+      }
+      const nextVoice = e instanceof VoicePayloadTooLargeError ? undefined : replacement(unknownVoice);
+      if (!nextVoice || attempt === 1) {
+        log({ step: "配音", message: `配音失败（跳过）：${failureText.slice(0, 120)}`, level: "warn", at: Date.now() });
+        return null;
+      }
+      log({ step: "配音", message: `音色 ${currentVoice} 失败，改派 ${nextVoice} 重试：${failureText.slice(0, 100)}`, level: "warn", at: Date.now() });
+      voice = nextVoice;
+    }
   }
+  return null;
 }
 
 export async function generateVoice(
@@ -541,6 +620,7 @@ export async function generateVoice(
   logger.info("voice", "开始生成配音", { characters: characters.length, concurrency, force, chapterScope: chapterIndexes ? chapterIndexes.size : "all" });
 
   const jobs = buildVoiceJobs(cfg, chapters, characters, chapterIndexes);
+  const channels = new Map<string, VoiceChannelState>();
   // 静默预分区：缓存命中的句子直接记入结果，不走合成/进度链路。
   // 解决"点一次配音重配，全书 N 句挨个走一遍进度"——命中只是本地文件存在性检查，不产生 TTS 调用。
   // force（整批重配）时跳过检查，全部合成。
@@ -608,8 +688,9 @@ export async function generateVoice(
     while (idx < pending.length) {
       if (isAborted?.()) return;
       const job = pending[idx++];
-      const path = await runVoiceJob(cfg, job, cacheRoot, log, force, isAborted, (n) => {
-        synthChars += n;
+      const path = await executeVoiceJob({
+        cfg, job, cacheRoot, log, force, isAborted, channels,
+        onSynthesis: (n) => { synthChars += n; },
       });
       // 中止且本任务未产出：不计进度、不上屏（与 images 的「已中止且本任务未产出」同口径）。
       // 旧实现先 emitProgress 再判中止，于是点停止后进度条还会前进、日志还会打出
@@ -631,6 +712,15 @@ export async function generateVoice(
   };
 
   await Promise.all(Array.from({ length: concurrency }, () => runner()));
+  const stoppedChannels = [...channels.values()].filter((channel) => channel.permanentFailure).length;
+  if (stoppedChannels) {
+    log({
+      step: "配音",
+      message: `配音阶段结束：${stoppedChannels} 条线路因账号级错误停止，未完成台词均已记入失败列表；修复线路后重跑可补全缺失配音。`,
+      level: "error",
+      at: Date.now(),
+    });
+  }
   // 实字计费：只统计实际下发 TTS 的文本（缓存命中不发请求不计费；中止后未派发的任务也不计）
   const chars = synthChars;
   logger.info("voice", "配音生成完成", { total: jobs.length, success: Object.keys(vocal).length, failed: failed.length, chars });
@@ -706,11 +796,12 @@ export async function repairVoiceAssets(
   let mergeChain: Promise<void> = Promise.resolve();
   // 本轮新写入的文件：映射合并失败时也不能在随后的孤儿清理里被删掉（付费产物，可被下次内容索引认领）
   const freshFiles = new Set<string>();
+  const channels = new Map<string, VoiceChannelState>();
   const worker = async (): Promise<void> => {
     while (idx < need.length) {
       if (isAborted?.()) return;
       const job = need[idx++];
-      const path = await runVoiceJob(cfg, job, cacheRoot, log, true, isAborted);
+      const path = await executeVoiceJob({ cfg, job, cacheRoot, log, force: false, isAborted, channels });
       if (path) {
         fixed++;
         freshFiles.add((path.split(/[\\/]/).pop() || "").toLowerCase());
@@ -752,8 +843,7 @@ export async function repairVoiceAssets(
         // 不回收本轮刚生成的文件：映射写失败只记 warn，但文件是付费产物，删掉会进入「生成→写失败→删除→再生成」循环
         if (referenced.has(e.name.toLowerCase()) || freshFiles.has(e.name.toLowerCase())) continue;
         try {
-          await tauri.mkdirAll(trashDir);
-          await tauri.replacePath(e.path, `${trashDir}/${e.name}`);
+          await moveToRecovery(e.path, trashDir);
           purged++;
         } catch (moveError) {
           // 回收失败（权限/跨盘）绝不退回删除：付费产物宁可留着，仅告警

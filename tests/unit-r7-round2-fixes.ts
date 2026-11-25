@@ -22,6 +22,8 @@ import { tauri } from "../src/utils/tauri";
 import type { ChapterScript } from "../src/core/types";
 import type { ApiConfig } from "../src/core/types";
 
+const EDITED_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
 let passed = 0;
 const failures: string[] = [];
 function ok(cond: boolean, msg: string): void {
@@ -136,7 +138,7 @@ async function testEditVariantFilenameByInputMime(): Promise<void> {
     return {
       status: 200,
       contentType: "application/json",
-      bodyBase64: Buffer.from(JSON.stringify({ data: [{ b64_json: "aGVsbG8=" }] }), "utf8").toString("base64"),
+      bodyBase64: Buffer.from(JSON.stringify({ data: [{ b64_json: EDITED_PNG }] }), "utf8").toString("base64"),
     };
   }) as typeof tauri.http;
   try {
@@ -158,7 +160,7 @@ async function testEditVariantFilenameByInputMime(): Promise<void> {
         outputFormat: out,
       });
       eq(multipartNames(seen[0]), [want], `输入 ${mime} → 文件名应为 ${want}`);
-      eq(r.dataB64, "aGVsbG8=", `输入 ${mime} 应返回图片数据`);
+      eq(r.dataB64, EDITED_PNG, `输入 ${mime} 应返回图片数据`);
     }
     // 输出格式仍要通过独立的 output_format 字段传递
     await editImageVariant(fakeCfg(), {
@@ -179,13 +181,13 @@ async function testEditVariantRetriesThenSucceeds(): Promise<void> {
     calls++;
     if (calls === 1) return { status: 503, contentType: "application/json", bodyBase64: Buffer.from(JSON.stringify({ error: { message: "upstream busy" } })).toString("base64") };
     if (calls === 2) return { status: 429, contentType: "application/json", bodyBase64: Buffer.from(JSON.stringify({ error: { message: "rate limited" } })).toString("base64") };
-    return { status: 200, contentType: "application/json", bodyBase64: Buffer.from(JSON.stringify({ data: [{ b64_json: "b2s=" }] })).toString("base64") };
+    return { status: 200, contentType: "application/json", bodyBase64: Buffer.from(JSON.stringify({ data: [{ b64_json: EDITED_PNG }] })).toString("base64") };
   }) as typeof tauri.http;
   try {
     const r = await editImageVariant(fakeCfg(), {
       imageB64: Buffer.from("x").toString("base64"), imageMime: "image/png", prompt: "p", width: 1, height: 1,
     });
-    eq(r.dataB64, "b2s=", "503/429 之后应重试并成功");
+    eq(r.dataB64, EDITED_PNG, "503/429 之后应重试并成功");
     ok(calls >= 3, `应至少尝试 3 次，实际 ${calls}`);
   } finally {
     tauri.http = original;

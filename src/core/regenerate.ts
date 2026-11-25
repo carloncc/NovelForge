@@ -10,7 +10,7 @@ import type {
   ProjectVisualBible,
 } from "./types";
 import { DEFAULT_BACKGROUND_REUSE } from "./types";
-import { buildImageTasks, runImageTask } from "./images";
+import { buildImageTasks, DEFAULT_NEGATIVE, expectedImageMetaForTask, runImageTask } from "./images";
 import { setImageConcurrency } from "../api/openaiCompatible";
 import { buildVoiceJobs, runVoiceJob } from "./voice";
 import { concurrencyFor } from "../stores/configMigration";
@@ -94,6 +94,24 @@ export interface RegenBatchStats {
   failedTasks: { id: string; usage: string }[];
 }
 
+async function markDependentImageCachesStale(ctx: RegenContext, tasks: ImageTask[], sourceId: string): Promise<void> {
+  const dependents = tasks.filter((task) => task.refFromTask === sourceId || task.refFromTasks?.includes(sourceId));
+  const cacheDir = `${cacheRootFor(ctx.outputDir)}/images`;
+  for (const task of dependents) {
+    const path = await cacheHit(cacheDir, task.fileName);
+    if (!path) continue;
+    const meta = expectedImageMetaForTask(task, ctx.cfg, DEFAULT_NEGATIVE);
+    meta.identityFingerprint = "invalidated";
+    try {
+      // Keep paid image bytes recoverable, including legacy images without metadata.
+      await tauri.writeTextFile(`${path}.meta.json`, JSON.stringify(meta));
+    } catch (error) {
+      ctx.log({ step: "素材", message: `参考图已更新，但关联图片缓存标记失败：${task.usage ?? task.id}（${String(error).slice(0, 160)}）`,
+        level: "warn", at: Date.now() });
+    }
+  }
+}
+
 /**
  * 按条件重新生成一批图像任务（跳过缓存、覆盖旧文件）。
  * predicate 接收单个任务，返回 true 的任务会被重生成。
@@ -143,16 +161,15 @@ export async function regenerateImages(
 
   // 图生图参考链：三视图 → 默认立绘 → 表情；任一被重生成后立即更新参考路径
   const figureBase: Record<string, string> = {};
-  for (const t of tasks) {
-    if (t.refFromTask && !figureBase[t.refFromTask]) {
-      const refTask = allTasks.find((candidate) => candidate.id === t.refFromTask);
-      if (refTask) {
-        // B83：API 常回 jpeg/webp，参考图预填只查精确 .png 会漏掉已有依赖图。
-        // 改用 cacheHit 按 basename 匹配常见图片扩展名。
-        const cached = await cacheHit(`${cacheRoot}/images`, refTask.fileName).catch(() => null);
-        if (cached) figureBase[t.refFromTask] = cached;
-      }
-    }
+  const referenceIds = new Set(tasks.flatMap((task) => [
+    ...(task.refFromTask ? [task.refFromTask] : []), ...(task.refFromTasks ?? []),
+  ]));
+  for (const referenceId of referenceIds) {
+    const refTask = allTasks.find((candidate) => candidate.id === referenceId);
+    if (!refTask) continue;
+    // 同时预载主身份与同框人物；扩展名按实际缓存探测，避免漏掉 JPEG/WebP 依赖。
+    const cached = await cacheHit(`${cacheRoot}/images`, refTask.fileName).catch(() => null);
+    if (cached) figureBase[referenceId] = cached;
   }
 
   const total = tasks.length;
@@ -263,6 +280,7 @@ export async function regenerateImages(
         if (path) {
           results.push({ task, path });
           figureBase[task.id] = path;
+          await markDependentImageCachesStale(ctx, allTasks, task.id);
           // 先合并映射再回调：前端 onProgress 立即读 assets.json 时已包含新图
           await mergeIncremental({ task, path });
           onProgress?.(done, total, task.usage ?? task.fileName, path);

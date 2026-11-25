@@ -9,6 +9,16 @@ export function stableHash(text: string): string {
   return h.toString(36);
 }
 
+/** 64-bit FNV-1a for content fingerprints; not a cryptographic integrity check. */
+export function contentHash64(input: string): string {
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of new TextEncoder().encode(input)) {
+    hash ^= BigInt(byte);
+    hash = BigInt.asUintN(64, hash * 0x100000001b3n);
+  }
+  return hash.toString(16).padStart(16, "0");
+}
+
 /**
  * 归一化实体 id：
  * - 纯 ASCII 标识直接清洗小写化（保持可读、兼容旧数据）；

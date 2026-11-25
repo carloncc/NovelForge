@@ -32,6 +32,7 @@ import {
   TTS_SPEECH_MAX_CHARS,
   ambientSeId,
   detectWeather,
+  figureHeadSlackPx,
   figureTransformTarget,
   figureVisibleRatio,
   renderChapter,
@@ -173,27 +174,37 @@ function testFigureFramingGeometry(): void {
 
   const contained = 1440; // 1024² 立绘 contain 到 1440 高的舞台
   const visible = figureVisibleRatio(FIGURE_FRAMING_SCALE, FIGURE_FRAMING_OFFSET_Y);
-  const expected = (contained - FIGURE_FRAMING_OFFSET_Y) / (contained * FIGURE_FRAMING_SCALE);
+  // 引擎真实语义（pivot=舞台中线 720）：screenY = 720 + offsetY + (sy−720)×scale
+  // 可见素材区间 = [max(0, (−720−offset)/scale+720), min(1440, (720−offset)/scale+720)]
+  const mid = contained / 2;
+  const expected =
+    (Math.min(contained, (mid - FIGURE_FRAMING_OFFSET_Y) / FIGURE_FRAMING_SCALE + mid)
+      - Math.max(0, (-mid - FIGURE_FRAMING_OFFSET_Y) / FIGURE_FRAMING_SCALE + mid)) / contained;
   assert(
     Math.abs(visible - expected) < 1e-9,
-    `可见比例应由「(contain − offsetY) ÷ (contain × scale)」推出 ${expected}，实际 ${visible}`,
+    `可见比例应由引擎中线 pivot 几何推出 ${expected}，实际 ${visible}`,
   );
-  // 手算值：顶边 = 1440 − 1440×1.75 + 350 = −730 → 可见 1440+730 = 2170 / 2520 ≈ 43.3%
+  // 手算值：Δ=580 → 头顶安全余量 720×1.75−720−580 = −40px（头完整），可见 [0,800]/1440 ≈ 55.6%
   assert(
-    Math.abs(visible - 0.4325) < 0.001,
-    `FIGURE_FRAMING 的可见比例应约 43.3%（2560×1440 舞台），实际 ${(visible * 100).toFixed(1)}%`,
+    Math.abs(visible - 0.5556) < 0.001,
+    `FIGURE_FRAMING 的可见比例应约 55.6%（头→膝盖以上，2560×1440 舞台），实际 ${(visible * 100).toFixed(1)}%`,
   );
   assert(
     visible > 0.25 && visible < 0.6,
     `半身取景的可见比例应落在 25%–60%（腰部～大腿取景区间），实际 ${(visible * 100).toFixed(1)}%`,
   );
+  // 硬约束：取景永不裁头（余量 ≤0 表示顶沿未被推出屏幕）
+  const slack = figureHeadSlackPx(FIGURE_FRAMING_SCALE, FIGURE_FRAMING_OFFSET_Y);
+  assert(slack <= 0 && slack >= -60, `头顶安全余量应为 [−60,0]（旧值 −350→+190 会切头），实际 ${slack}`);
 
   const zoom = figureVisibleRatio(FIGURE_FRAMING_ZOOM_SCALE, FIGURE_FRAMING_ZOOM_OFFSET_Y);
   assert(
-    Math.abs(zoom - 0.3267) < 0.001,
-    `FIGURE_FRAMING_ZOOM 的可见比例应约 32.7%，实际 ${(zoom * 100).toFixed(1)}%`,
+    Math.abs(zoom - 0.4961) < 0.001,
+    `FIGURE_FRAMING_ZOOM 的可见比例应约 49.6%，实际 ${(zoom * 100).toFixed(1)}%`,
   );
   assert(zoom < visible, "高潮推近必须比常规取景更近（可见比例更小）");
+  const zoomSlack = figureHeadSlackPx(FIGURE_FRAMING_ZOOM_SCALE, FIGURE_FRAMING_ZOOM_OFFSET_Y);
+  assert(zoomSlack <= 0 && zoomSlack >= -60, `推近档头顶安全余量应为 [−60,0]，实际 ${zoomSlack}`);
 
   // 变换 JSON 必须由常量算出（防止有人改常量却忘了改字符串）
   const parse = (json: string): { scale: { x: number }; position: { x: number; y: number } } =>

@@ -17,6 +17,7 @@ import {
 import { testLlm, testVision, testTts, testImage, fetchModelsForChannel } from "../api/openaiCompatible";
 import { templatesForCapability } from "../api/templates";
 import { fetchMiniMaxVoices } from "../core/voiceProfiles";
+import { minimaxVoiceLabel } from "../core/minimaxVoices";
 import { errMsg } from "../utils/errors";
 import { log } from "../utils/logger";
 import { currentLang, t } from "../i18n";
@@ -324,6 +325,24 @@ async function onVoiceLibraryChange(cfg: ApiConfig, e: Event): Promise<void> {
 function isVoiceLibraryCleared(cfg: ApiConfig): boolean {
   return Array.isArray(cfg.extra?.voiceLibrary) && (cfg.extra!.voiceLibrary as string[]).length === 0;
 }
+
+/**
+ * 旁白音色（`extra.narratorVoice`）。
+ *
+ * 旧实现把旁白固定成「音色库第一项」——而旁白在本项目里占全部配音行的 55%（实测 604 条里 334 条），
+ * 于是「整部书像一个人在念」，且用户改不了。留空 = 沿用旧行为，保证存量项目不变。
+ */
+function onNarratorVoiceChange(cfg: ApiConfig, e: Event): void {
+  const value = (e.target as HTMLSelectElement).value.trim();
+  if (!cfg.extra) cfg.extra = {};
+  if (value) cfg.extra.narratorVoice = value;
+  else delete cfg.extra.narratorVoice;
+}
+
+// 在脚本里调 t()：check-i18n 的源码扫描只认代码里的 t("…") 字面量，
+// 直接写在 template 的 {{ }} 里会被漏掉（门禁会报「未进字典」）。
+const narratorVoiceLabel = t("旁白音色（留空 = 音色库第一项）");
+const narratorVoiceDefaultLabel = t("（默认：音色库第一项）");
 
 async function runTest(kind: ChannelKey, cfg: ApiConfig): Promise<void> {
   // 测试是真实调用（扣费）：图像通道含文生图＋图生图探测共 2 张，先确认
@@ -751,6 +770,20 @@ watch(
             <div v-if="isVoiceLibraryCleared(cfg)" class="notice danger mt-2">
               {{ t(VOICE_LIBRARY_EMPTY_MESSAGE) }}
             </div>
+            <label class="field mt-2">
+              <span>{{ narratorVoiceLabel }}</span>
+              <select
+                :value="(cfg.extra!.narratorVoice as string | undefined) ?? ''"
+                @change="(e: any) => onNarratorVoiceChange(cfg, e)"
+              >
+                <option value="">{{ narratorVoiceDefaultLabel }}</option>
+                <option
+                  v-for="v in ((cfg.extra!.voiceLibrary as string[] | undefined) ?? []).filter((x: string) => !!x)"
+                  :key="v"
+                  :value="v"
+                >{{ v }} · {{ minimaxVoiceLabel(v) }}</option>
+              </select>
+            </label>
             <div v-if="cfg.adapter === 'minimax-tts' || /minimaxi?\.com/i.test(cfg.baseUrl)" class="row mt-2">
               <button class="btn secondary small" :disabled="voiceFetching === cfg.id || !cfg.apiKey" @click="fetchVoicesFor(cfg)">
                 {{ voiceFetching === cfg.id ? t("获取中…") : t("从 MiniMax 获取音色") }}
@@ -931,6 +964,21 @@ watch(
         </div>
       </div>
 
+      <div class="cfg-row">
+        <label class="field grow-2 mb-0">
+          <span>{{ t("立绘透明底：优先用模型透明背景（需模型支持）") }}</span>
+          <!-- 说明与勾选框同处外层 label 内（不再嵌套第二个 label：嵌套 label 是非法结构，
+               且点击内层文案时内外两个 label 都可能转发激活 → 复选框连翻两次、看起来「点不动」） -->
+          <span class="cutout-desc">
+            <input
+              type="checkbox"
+              :checked="configState.cutout?.transparentBackground === true"
+              @change="(e: any) => { configState.cutout!.transparentBackground = (e.target as HTMLInputElement).checked; }"
+            />
+            {{ t("开启后立绘/动作/物品/三视图不再拼绿幕提示词，直接向支持该参数的图像线路请求 background=transparent（OpenAI 官方 gpt-image 走 /v1/images/generations 支持，需 output_format=png）；线路忽略该参数时自动回退绿幕 + 本地抠图并告警一次。默认关闭。") }}
+          </span>
+        </label>
+      </div>
       <div class="cfg-row">
         <label class="field grow-2 mb-0">
           <span>{{ t("抠图方式") }}</span>

@@ -1,4 +1,4 @@
-import { esc, renderChapter, renderConfig, renderSpokenText, sanitizeId, TEXTBOX_PAGE_MAX_CHARS } from "../src/core/render";
+import { esc, paginateForTextBox, renderChapter, renderConfig, renderSpokenText, sanitizeId, TEXTBOX_PAGE_MAX_CHARS } from "../src/core/render";
 import type { ChapterScript, ExtractionResult } from "../src/core/types";
 import type { RenderAssets } from "../src/core/render";
 
@@ -95,7 +95,7 @@ function main(): void {
       time: "",
       bgPrompt: "",
       itemEvents: [{ triggerIndex: 0, itemId: "../../etc/passwd;bgm:evil", action: "obtain", description: "描述" }],
-      lines: [{ type: "narration", text: "获得物品" }],
+      lines: [{ type: "narration", text: "获得邪物" }],
       figures: [],
     }],
   });
@@ -191,7 +191,7 @@ function main(): void {
   // #1458：分页阈值下调到与文本框实际容量对齐（MESSAGE_MAX 32 / TEXTBOX_PAGE 64），
   // 长句拆成多屏（此处 3 屏）；去掉消息前缀后拼接必须与原文逐字一致（不得静默裁掉）。
   assert(nar9.length >= 2, `长旁白应拆成多屏，实际 ${nar9.length}: ${nar9.join(" | ")}`);
-  const cleaned9 = nar9.map((l) => l.replace(/^:/, "").replace(/;$/, "")).join("");
+  const cleaned9 = nar9.map((l) => l.replace(/^:/, "").replace(/;$/, "").replace(/\|/g, "")).join("");
   assert(cleaned9 === "城门前，守夜人林澈握着佩剑，目光如鹰隼般扫视着官道上渐行渐远的人流。他已经在城门口站了整整六个时辰。", `长旁白拆分后内容应逐字完整，实际: ${JSON.stringify(cleaned9)}`);
 
   // 10) 动作标签旁白吸收：形如「X叹了口气：」不独立成行，下句对话保留
@@ -219,7 +219,14 @@ function main(): void {
     { type: "narration", text: "我该不该相信她呢……", monologue: true },
   ];
   const out12 = renderChapter(s12, { characters: cards.characters, items: cards.items, assets, introCard: false }, 1);
-  assert(out12.includes(":「我该不该相信她呢……」;"), "独白应用「」包裹");
+  assert(
+    out12.includes(":我该不该相信她呢……;"),
+    "独白不再用「」包裹（#1614：第一人称小说误标独白会造成无名对白；对话自带引号原样保留）",
+  );
+  assert(
+    !out12.includes(":「我该不该相信她呢……」;"),
+    "独白不得被渲染层加引号",
+  );
 
   // 13) 有配音的台词不拆分：保持单条，避免换页掐断语音
   const s13 = makeScript();
@@ -330,6 +337,57 @@ function main(): void {
     assert(rendered2.includes("|"), "分页符应存在");
     assert(rendered2.split("\\|").join("|").split("|").join("") === withPipes.replace(/\|/g, ""), "混合场景还原应完整");
   }
+
+  const staging = makeScript();
+  staging.scenes[0].lines = [
+    { type: "narration", text: "我把铁钉往砖缝里按了按。" },
+    { type: "dialogue", characterId: "linche", text: "当然要记。" },
+  ];
+  staging.scenes[0].itemEvents = [{ triggerIndex: 1, itemId: "nail", action: "key", description: "在砖缝上留下记号" }];
+  const stageOptions = {
+    characters: cards.characters,
+    items: [{ id: "nail", name: "铁钉", appearance: "", note: "", imagePrompt: "" }],
+    assets: { ...assets, item: { nail: "/x/nail.png" }, vocal: { ch0_s1_0: "/x/nail-line.mp3" } },
+    introCard: false,
+  };
+  const staged = nonCommentLines(renderChapter(staging, stageOptions, 1));
+  const nailShown = staged.findIndex((line) => line.startsWith("changeFigure:nail.png"));
+  const nailSpoken = staged.indexOf(":我把铁钉往砖缝里按了按。 -vocal=nail-line.mp3;");
+  const nailCleared = staged.findIndex((line) => line.startsWith("changeFigure:none -id=item_nail"));
+  assert(nailShown >= 0 && nailShown < nailSpoken, "道具特写应在原文动作句之前切入");
+  // #1613 道具特写（cut-in）惯例：放大居中 + 背景虚化压暗（旧实现 scale 0.2 飘舞台顶部，被用户指"出现得不合适"）
+  assert(
+    staged.some((line) => line.startsWith('setTransform:{"blur":8,"brightness":0.55} -target=bg-main')),
+    "道具特写应虚化并压暗背景",
+  );
+  assert(
+    staged.some((line) => line.includes('"scale":{"x":0.85,"y":0.85}') && line.includes("-target=item_nail")),
+    "单件道具应放大居中展示（scale 0.85）",
+  );
+  assert(nailCleared > nailSpoken, "道具特写应停留到推进后（约 2 句）再离场，而不是动作句后立刻消失");
+  assert(
+    staged.some((line) => line.startsWith('setTransform:{"blur":0,"brightness":1} -target=bg-main')),
+    "道具特写离场时应还原背景虚化/亮度",
+  );
+  assert(!staged.some((line) => line.startsWith("intro:「铁钉」")), "道具不应插入阻断阅读的说明卡");
+  staging.scenes[0].lines[0].text = "我把它往砖缝里按了按。";
+  assert(!renderChapter(staging, stageOptions, 1).includes("changeFigure:nail.png"), "没有原句依据的道具不应浮现");
+  staging.scenes[0].itemEvents[0].triggerText = "把它往砖缝里按";
+  assert(renderChapter(staging, stageOptions, 1).includes("changeFigure:nail.png"), "精确原文锚点应支持道具代称");
+
+  assert(
+    paginateForTextBox("像有人在墙外面不停地走。我们这座城堡全是用废铁焊起来的。", 16)
+      .split("|")[0] === "像有人在墙外面不停地走。",
+    "换行应优先落在完整句子后",
+  );
+  const quoted = makeScript();
+  quoted.scenes[0].lines = [{
+    type: "dialogue", characterId: "linche", text: "「我这就去城墙上等着，等第一班巡夜人到了，等你们听见外面传来三下响动，我们再回来……」",
+  }];
+  const quotedLines = nonCommentLines(renderChapter(quoted, {
+    characters: cards.characters, items: [], assets, introCard: false,
+  }, 1)).filter((line) => line.startsWith("林澈:"));
+  assert(quotedLines.length === 1 && quotedLines[0].includes("……」"), "省略号与后引号应留在同一条台词");
 
   console.log("=== 渲染注入边界测试通过 ===");
 }

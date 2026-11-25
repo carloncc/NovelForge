@@ -9,6 +9,7 @@ import {
   writeWebSecretsAsync,
 } from "../utils/webKeys";
 import { getTemplate } from "../api/templates";
+import { MINIMAX_ZH_VOICE_IDS } from "../core/minimaxVoices";
 import { limiterKeyForConfig, pruneLimiters } from "../api/openaiCompatible";
 import {
   CONFIG_SCHEMA_VERSION,
@@ -79,17 +80,73 @@ export function defaultApiConfig(kind: ChannelKey): ApiConfig {
   };
 }
 
+/** 该 TTS 通道是否 MiniMax 家族（音色 id 必须命中官方系统音色表） */
+export function isMinimaxVoiceChannel(cfg: ApiConfig | undefined): boolean {
+  if (!cfg) return false;
+  if ((cfg.adapter ?? "") === "minimax-tts") return true;
+  return /minimaxi?\.(com|chat)/i.test(cfg.baseUrl ?? "");
+}
+
+/**
+ * MiniMax 家族里「按命名规律编出来」的音色 id 形态。
+ *
+ * 官方男/女声只有 `male-qn-qingse|jingying|badao|daxuesheng`（可带 `-jingpin` 精品后缀），
+ * 女声另有 `female-shaonv|yujie|chengshu|tianmei`（无 `-qn-` 形态）。
+ * 历史上 `extra.voiceLibrary` 被填入过 `male-qn-chengshu` / `female-qn-qingxin` / `male-qn-yange` /
+ * `female-qn-jingling|tianmei|wenrou|yujie` 这类**对称编造**的 id，厂商侧一律 400
+ * `voice id not exist (code 2054)`。
+ *
+ * 只按这个**形态**剔除，不做「白名单表外一律删」——音色库里还有 Cantonese / English / Japanese /
+ * Korean 等官方多语音色与克隆音色，白名单会把它们误杀（多语言用户直接不能配音）。
+ */
+const FABRICATED_MINIMAX_VOICE = /^(male|female)-qn-(?!(qingse|jingying|badao|daxuesheng)(-jingpin)?$)/i;
+
+/**
+ * 剔除「厂商侧不存在」的音色 id（#2054 事故的根因）。
+ *
+ * 背景：`buildVoiceJobs` 只校验「在不在音色库里」——库里既然有假 id，校验就形同虚设，
+ * 于是每条台词都先 400 再回退默认音色：三个主角变成同一个嗓子、延迟翻倍、日志被刷爆。
+ *
+ * 规则（仅 MiniMax 家族生效；其它厂商 id 由厂商自定、含克隆音色，一律不动）：
+ * 1. 命中编造形态的 id 直接剔除；
+ * 2. 非空列表若全部为伪造音色，回退官方中文音色表；显式空列表保持为空。
+ */
+export function sanitizeVoiceLibrary(cfg: ApiConfig | undefined, lib: string[]): string[] {
+  if (!lib.length || !isMinimaxVoiceChannel(cfg)) return lib;
+  const valid = lib.filter((id) => !FABRICATED_MINIMAX_VOICE.test(id));
+  if (valid.length) return valid;
+  return [...MINIMAX_ZH_VOICE_IDS];
+}
+
 export function voiceLibraryFor(cfg: ApiConfig | undefined): string[] {
   const lib = cfg?.extra?.voiceLibrary;
   if (Array.isArray(lib)) {
     // 显式列表（含被用户清空成 []）以用户为准，不再回填 17 个默认音色（此前清空无效）；
     // #1139：清空后配音不可用（各 TTS 服务均无名为 "default" 的音色），调用方须先校验
     // 空库并提示用户补充音色，禁止再静默回退字面量 "default" 逐句失败重试。
-    return Array.from(new Set((lib as string[]).map((v) => String(v)).filter(Boolean)));
+    return sanitizeVoiceLibrary(
+      cfg,
+      Array.from(new Set((lib as string[]).map((v) => String(v)).filter(Boolean))),
+    );
   }
   // 未设置过（undefined）：默认音色 + 适配器模板音色
   const tplVoices = cfg?.adapter ? (getTemplate(cfg.adapter)?.voices ?? []) : [];
-  return Array.from(new Set([...DEFAULT_VOICE_LIBRARY, ...tplVoices]));
+  return sanitizeVoiceLibrary(cfg, Array.from(new Set([...DEFAULT_VOICE_LIBRARY, ...tplVoices])));
+}
+
+/**
+ * 旁白/独白音色（`extra.narratorVoice`）。
+ *
+ * 旧实现固定用 `library[0]` —— 那是**音色库第一项**，通常是男声，而且用户无从修改。
+ * 而旁白在本项目里占全部配音行的 55%（实测 604 条引用里 334 条），
+ * 于是「整部书像一个人在念」。现在：显式配置且合法就用它，否则回退旧行为（library[0]）。
+ */
+export function narratorVoiceFor(cfg: ApiConfig | undefined, library: string[]): string {
+  const explicit = cfg?.extra?.narratorVoice;
+  if (typeof explicit === "string" && explicit.trim() && library.includes(explicit.trim())) {
+    return explicit.trim();
+  }
+  return library[0] ?? "";
 }
 
 /** 音色库为空时的可读错误（#1139）：配音阶段直接抛它，而不是逐句请求假音色 "default" */

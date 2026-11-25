@@ -3,7 +3,7 @@ import { setLlmConcurrency } from "../api/openaiCompatible";
 import { tauri } from "../utils/tauri";
 import { errMsg } from "../utils/errors";
 import { extname, normalizePath, safeFilename } from "../utils/path";
-import { imageMimeForPath } from "../utils/mime";
+import { imageMimeForBase64, imageMimeForPath } from "../utils/mime";
 import { t } from "../i18n";
 import { buildImageTasks, figureCostumeEntries, stripBackground } from "./images";
 import { sanitizePrompt, appendSafeStyleSuffix } from "../utils/promptRewriter";
@@ -26,6 +26,7 @@ import type {
   VisualInputSignature,
 } from "./types";
 import { updateAssetMap } from "./assetMap";
+import { contentHash64 as visualInputHash } from "./ids";
 
 const VISUAL_BIBLE_VERSION = 1 as const;
 const NOVEL_CHUNK_LIMIT = 12_000;
@@ -1859,9 +1860,63 @@ export async function replaceCharacterReference(
     nextCharacter.sourceReferencePath = relativePath;
     nextCharacter.sourceRevision = characterSourceRevision(storedCharacter) + 1;
     nextCharacter.sheetSourceRevision = characterSheetSourceRevision(storedCharacter);
-    return { bible: next, cards: [characterCard], afterPublish: () => invalidateCharacterCaches(outputDir, invalidationCharacter) };
+    const updatedCard = { ...characterCard, referenceImagePath: relativePath };
+    delete updatedCard.referenceImage;
+    return { bible: next, cards: [updatedCard], afterPublish: () => invalidateCharacterCaches(outputDir, invalidationCharacter) };
   }, bible);
+  characterCard.referenceImagePath = bible.characters[characterId].sourceReferencePath;
+  delete characterCard.referenceImage;
   return bible;
+}
+
+async function clearCharacterReference(outputDir: string, bible: ProjectVisualBible, card: CharacterCard): Promise<void> {
+  await mutateAndPublishVisualBible(outputDir, async () => {
+    const next = cloneVisualBible(bible);
+    const character = next.characters[card.id];
+    delete character.sourceReferencePath;
+    character.sourceRevision = characterSourceRevision(bible.characters[card.id]) + 1;
+    markCharacterBibleChanged(next, card.id);
+    const clearedCard = { ...card, referenceImagePath: undefined };
+    delete clearedCard.referenceImage;
+    return { bible: next, cards: [clearedCard], afterPublish: () => invalidateCharacterCaches(outputDir, card) };
+  }, bible);
+  delete card.referenceImage;
+  delete card.referenceImagePath;
+}
+
+async function syncEditedCharacterReference(outputDir: string, bible: ProjectVisualBible, card: CharacterCard): Promise<void> {
+  const stored = bible.characters[card.id];
+  if (!stored) return;
+  if (!card.referenceImage && !card.referenceImagePath) {
+    await clearCharacterReference(outputDir, bible, card);
+    return;
+  }
+  const image = card.referenceImage ? parseLegacyImage(card.referenceImage)
+    : await readReferenceFile(visualBiblePath(outputDir, card.referenceImagePath!), `Character reference for ${card.id}`);
+  const oldImage = stored.sourceReferencePath
+    ? await tauri.readFileBase64(visualBiblePath(outputDir, stored.sourceReferencePath)).catch(() => undefined)
+    : undefined;
+  if (oldImage?.replace(/\s+/g, "") === image.dataB64) {
+    card.referenceImagePath = stored.sourceReferencePath;
+    delete card.referenceImage;
+  } else {
+    await replaceCharacterReference(outputDir, bible, card, image);
+  }
+}
+
+/** Publish uploaded identities before saving card pointers, preserving previous source artifacts. */
+export async function syncEditedCharacterReferences(
+  outputDir: string, previous: CharacterCard[], cards: CharacterCard[],
+): Promise<void> {
+  const previousById = new Map(previous.map((card) => [card.id, card]));
+  const changed = cards.filter((card) => {
+    const old = previousById.get(card.id);
+    return old && (old.referenceImage !== card.referenceImage || old.referenceImagePath !== card.referenceImagePath);
+  });
+  if (!changed.length) return;
+  const { visualBible } = await loadVisualBible(outputDir);
+  if (!visualBible) return;
+  for (const card of changed) await syncEditedCharacterReference(outputDir, visualBible, card);
 }
 
 /**
@@ -1932,7 +1987,7 @@ ${character.imagePrompt || "(none)"}
 
 /**
  * 1407 纯函数：把视觉守门变更后的角色 prompt 合并回磁盘卡片。
- * 只合并绘画提示词（imagePrompt/threeViewPrompt）：未知 id 跳过、其余字段原样保留，
+ * 合并绘画提示词与已发布的参考图路径：未知 id 跳过、其余字段原样保留，
  * 避免把用户在卡片页的手改（姓名/音色/服装名等）覆盖掉。
  */
 export function mergeUpdatedCardsIntoStored(
@@ -1946,9 +2001,17 @@ export function mergeUpdatedCardsIntoStored(
     if (!next) return stored;
     const imagePrompt = next.imagePrompt ?? stored.imagePrompt;
     const threeViewPrompt = next.threeViewPrompt ?? stored.threeViewPrompt;
-    if (imagePrompt === stored.imagePrompt && threeViewPrompt === stored.threeViewPrompt) return stored;
+    const syncReference = Object.prototype.hasOwnProperty.call(next, "referenceImagePath");
+    const referenceChanged = syncReference
+      && (stored.referenceImagePath !== next.referenceImagePath || stored.referenceImage !== undefined);
+    if (imagePrompt === stored.imagePrompt && threeViewPrompt === stored.threeViewPrompt && !referenceChanged) return stored;
     changedIds.push(stored.id);
-    return { ...stored, imagePrompt, threeViewPrompt };
+    const merged = { ...stored, imagePrompt, threeViewPrompt };
+    if (syncReference) {
+      merged.referenceImagePath = next.referenceImagePath;
+      delete merged.referenceImage;
+    }
+    return merged;
   });
   return { characters, changedIds };
 }
@@ -2366,8 +2429,7 @@ function parseLegacyImage(rawImage: string): { dataB64: string; mime: string } {
   if (dataB64.length > MAX_IMAGE_BASE64_LENGTH || !/^[A-Za-z0-9+/]+={0,2}$/.test(dataB64)) {
     throw new Error("Image payload is not valid bounded base64 data");
   }
-  const mime = dataB64.startsWith("/9j/") ? "image/jpeg" : dataB64.startsWith("UklGR") ? "image/webp" : "image/png";
-  return { dataB64, mime: match ? normalizeImageMime(match[1]) : mime };
+  return { dataB64, mime: imageMimeForBase64(dataB64, match ? normalizeImageMime(match[1]) : "image/png") };
 }
 
 function hasSupportedImageSignature(dataB64: string): boolean {
@@ -2592,16 +2654,16 @@ async function publishVisualBibleMutation(
   await writeManifestAtomically(artifactDir, canonicalManifest);
   // 1407：清单落盘后同步 cards.json（描述重生成/全局重生成的新 prompt 此前只进清单与内存，
   // 管线按 cards.json 旧 prompt 出图、重启后回退）。失败只记 warn，见 syncMutationCardsToDisk。
+  for (const migration of migrations) {
+    migration.card.referenceImagePath = migration.relativePath;
+    delete migration.card.referenceImage;
+  }
   if (mutation.cards?.length) {
     try {
       await syncMutationCardsToDisk(outputDir, mutation.cards);
     } catch (e) {
       logger.warn("visualBible", `卡片同步失败（${errMsg(e).slice(0, 120)}），内存与清单为新值，重启后可能回退`, { outputDir });
     }
-  }
-  for (const migration of migrations) {
-    migration.card.referenceImagePath = migration.relativePath;
-    delete migration.card.referenceImage;
   }
   if (syncTarget) syncVisualBible(syncTarget, canonicalManifest);
   try {
@@ -2654,17 +2716,6 @@ export async function saveVisualBible(
  * 保持原实现同时意味着所有既有指纹逐位不变——不会因为"算法变了"而误判输入已变化、
  * 触发全量重画。
  */
-function visualInputHash(input: string): string {
-  let hash = 0xcbf29ce484222325n;
-  const prime = 0x100000001b3n;
-  const bytes = new TextEncoder().encode(input);
-  for (const byte of bytes) {
-    hash ^= BigInt(byte);
-    hash = BigInt.asUintN(64, hash * prime);
-  }
-  return hash.toString(16).padStart(16, "0");
-}
-
 function imagePayloadHash(imageB64: string): string {
   const payload = parseLegacyImage(imageB64).dataB64;
   return visualInputHash(payload);
@@ -2807,10 +2858,10 @@ async function gatherVisualInputPayloads(
   const characterReferenceB64: Record<string, string> = {};
   for (const card of characters) {
     const sourcePath = bible.characters[card.id]?.sourceReferencePath ?? card.referenceImagePath;
-    if (sourcePath) {
-      characterReferenceB64[card.id] = await tauri.readFileBase64(visualBiblePath(outputDir, sourcePath));
-    } else if (card.referenceImage) {
+    if (card.referenceImage) {
       characterReferenceB64[card.id] = parseLegacyImage(card.referenceImage).dataB64;
+    } else if (sourcePath) {
+      characterReferenceB64[card.id] = await tauri.readFileBase64(visualBiblePath(outputDir, sourcePath));
     }
   }
   return { sourceReferenceB64, characterReferenceB64 };
