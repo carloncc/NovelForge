@@ -27,3 +27,7 @@ public/onnx/
 tests/.tmp-*
 # 跑测覆盖的 cutout 输出快照（与已跟踪的 cutout_green_bg_input.out.png 重复）
 tests/cutout-fixtures/green_bg_input.out.png
+
+# 本地 agent 工作流目录（不入库）
+.claude/
+.specs/
