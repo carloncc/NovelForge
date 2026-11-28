@@ -678,7 +678,7 @@ export const en: Record<string, string> = {
   "显示比例": "Display scale",
   "显示短句乱序": "Show short-line ordering issues",
   "暂无日志：开始生成后会在这里实时滚动显示": "No logs yet: they stream here in real time once generation starts",
-  "暂无项目：导入小说后前往生成页会自动创建，或点本卡右上角“新建项目…”": "No projects yet: importing a novel and going to the Generate page creates one automatically, or click “New Project…” at the top right of this card",
+  "暂无项目：导入小说后会自动登记，或点本卡右上角“新建项目…”": "No projects yet: importing a novel registers it automatically, or click “New Project…” at the top right of this card",
   "有任务正在生成中，请等待完成或中止后再切换项目": "A task is generating; wait for it to finish or abort before switching projects",
   "有失败任务待处理：": "Failed tasks pending: ",
   "有失败任务未处理（点开生成页 → 失败项）": "Failed tasks pending (open the Generate page → Failed items)",

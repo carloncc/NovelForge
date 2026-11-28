@@ -301,6 +301,11 @@ function persist(): void {
 export async function loadImageStoryState(): Promise<void> {
   if (imageStoryState.loaded) return;
   imageStoryState.loaded = true;
+  // #1616：未导入任何小说/项目时不要派生并登记「未命名作品-图片版」目录。
+  // 旧实现页面一打开就 bless + refreshFromDisk + pushLog→flushLogFile（mkdirAll），
+  // 在输出根目录留下垃圾文件夹（实测 Web 端 /app/未命名作品-图片版/.novel2vn/image-story.log）。
+  // 导入小说后由下方 mainProjectKey 的 watch 自动跟随，创建正确的目录。
+  if (!mainProjectKey()) return;
   let remembered = "";
   try {
     remembered = localStorage.getItem("novelforge:image-story-dir") ?? "";

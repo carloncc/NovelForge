@@ -459,6 +459,12 @@ async function openExternal(url: string): Promise<void> {
     </div>
     <div v-else class="card empty-next">
       <p class="hint">{{ t("还没有生成结果：请先去生成页执行一次整书生成，然后返回打包分发。") }}</p>
+      <!-- #1619：网页版「打开项目文件夹」会提示去点「复制路径」，但无生成结果时该按钮不存在，
+           提示等于死路。空状态也把当前项目路径与复制入口放出来。 -->
+      <p v-if="outputDir" class="hint" style="margin-top: 6px">
+        <code>{{ outputDir }}</code>
+        <button class="btn ghost small" style="margin-left: 8px" @click="copyPath">{{ t("复制路径") }}</button>
+      </p>
       <button class="btn small" @click="goPage('generate')">{{ t("去生成项目") }}</button>
     </div>
 

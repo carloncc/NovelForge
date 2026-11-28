@@ -1398,12 +1398,14 @@ async function regenCostumeSheet(characterId: string, costumeId: string): Promis
     </div>
 
     <input ref="charFileInput" type="file" accept="image/png,image/jpeg,image/webp" style="display: none" @change="onCharFileChange" />
-  </div>
 
-  <AssetPreview
-    v-if="preview"
-    :path="preview.path"
-    :label="preview.label"
-    @close="preview = null"
-  />
+    <!-- #1617：AssetPreview 必须放在 vb-panel 内部——与根 div 平级会让组件变成多根 Fragment，
+         外部传入的 class（如 mt-4）无法被自动继承（Vue 警告 + 视觉守门面板丢失上边距）。 -->
+    <AssetPreview
+      v-if="preview"
+      :path="preview.path"
+      :label="preview.label"
+      @close="preview = null"
+    />
+  </div>
 </template>

@@ -81,6 +81,7 @@ async function pickNovel(): Promise<void> {
     const doc = paths.length > 1 ? await importNovelFiles(paths) : await importNovelFile(paths[0]);
     if (!(await guardNovelDir(doc))) return;
     projectState.novel = doc;
+    registerImportedProject(doc);
     log.info("page", "导入小说成功", { fileCount: paths.length, chapters: doc.chapters.length, charCount: doc.fullText.length });
   } catch (e) {
     log.error("page", "导入小说失败", { error: errMsg(e) });
@@ -126,6 +127,7 @@ async function onNovelFile(e: Event): Promise<void> {
     }
     if (!(await guardNovelDir(doc))) return;
     projectState.novel = doc;
+    registerImportedProject(doc);
     log.info("page", "导入小说成功", { fileCount: vPaths.length, chapters: doc.chapters.length, charCount: doc.fullText.length, encoding: doc.encoding });
   } catch (err) {
     error.value = (err as Error).message;
@@ -342,6 +344,18 @@ async function newProject(): Promise<void> {
   }
 }
 
+/** 导入成功后登记「小说 × 输出目录」项目。
+ *  #1618：导入首本书时项目列表一直是空的（只有走「换书→新建独立目录」分支才会 upsert），
+ *  与空状态文案「导入小说后前往生成页会自动创建」不符；Web 版又没有「新建项目」入口，
+ *  换书后旧目录无法再从界面切回。这里在导入成功后就登记当前目录。
+ *  示例小说没有源文件（sourcePath 为空，重启后无法重建正文），登记会变成打不开的死条目，故跳过。 */
+function registerImportedProject(doc: NovelDoc): void {
+  if (!doc.sourcePath) return;
+  const dir = projectState.outputDir;
+  if (!dir) return;
+  upsertProject(dir, { fileName: doc.fileName, title: doc.chapters[0]?.title ?? "" });
+}
+
 /** 导入保护：新小说与当前目录快照不是同一本时，建议独立目录防串味。
  *  确定=自动建「小说名」子目录并切换；取消=留在当前目录（会覆盖旧缓存）。
  *  #1118：网页版同样执行（VFS 快照 + VFS 建目录），默认 /app/exports 下每本书一个子目录。 */
@@ -505,7 +519,7 @@ async function guardNovelDir(doc: { fileName: string; chapters: { title: string 
       <p v-if="lastEvictedProjects.length" class="hint small">
         {{ t("另有 {n} 个更早的项目未显示（列表最多保留 {limit} 个）。文件仍在磁盘上，点「新建项目…」选对应目录即可重新打开。", { n: lastEvictedProjects.length, limit: PROJECT_LIST_LIMIT }) }}
       </p>
-      <p v-if="!projectRows.length" class="faint small">{{ t("暂无项目：导入小说后前往生成页会自动创建，或点本卡右上角“新建项目…”") }}</p>
+      <p v-if="!projectRows.length" class="faint small">{{ t("暂无项目：导入小说后会自动登记，或点本卡右上角“新建项目…”") }}</p>
     </div>
 
     <AssetPreview

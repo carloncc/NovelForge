@@ -417,7 +417,10 @@ export function failureLogLevel(name: string, errText: string): "error" | "warn"
     // 实测全量日志：os error 3 出现 790 次、os error 2 一次都没有 —— 说明这条降级分支
     // 在 Windows 上原本是死代码，探针式的缓存读取（每章一个 script_chN_*.json）
     // 全部以红色 ERROR 刷屏，把真正的错误淹掉。
-    && /ENOENT|os error 2|os error 3|No such file|找不到指定的文件|找不到指定的路径|不存在/i.test(errText)
+    // #1615：Web 运行时（vfsWeb）抛的是 "File does not exist: /app/..."，旧模式表只认
+    // ENOENT/"No such file"/中文文案 → Web 端首次访问图片小说等页面时，探针式读取
+    // 不存在的缓存文件全被记成红色 ERROR（实测 7 条刷屏）。
+    && /ENOENT|os error 2|os error 3|No such file|File does not exist|file not found|找不到指定的文件|找不到指定的路径|不存在/i.test(errText)
   ) {
     return "debug";
   }

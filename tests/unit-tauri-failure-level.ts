@@ -26,6 +26,13 @@ assert(
   "Windows os error 2（文件不存在）必须降级为 debug",
 );
 assert(failureLogLevel("readTextFile", "No such file or directory (os error 2)") === "debug", "POSIX ENOENT 必须降级为 debug");
+// #1615：Web 运行时（vfsWeb）的文案是 "File does not exist: /app/..."，旧模式表漏掉 → 图片小说页
+// 首次访问时 7 条探针读取全刷红色 ERROR
+assert(
+  failureLogLevel("readTextFile", "File does not exist: /app/星陨之城的守夜人-图片版/.novel2vn/image-story.json") === "debug",
+  "Web 运行时 ENOENT（File does not exist）必须降级为 debug",
+);
+assert(failureLogLevel("readFileBase64", "file not found") === "debug", "小写 file not found 也应降级");
 assert(failureLogLevel("readFileBase64", "ENOENT") === "debug", "readFileBase64 同样适用");
 assert(failureLogLevel("hasTransparency", "系统找不到指定的路径。 (os error 3)") === "debug", "hasTransparency 同样适用");
 assert(failureLogLevel("pathExists", "os error 3") === "debug", "pathExists 同样适用");
